@@ -1,0 +1,413 @@
+#include "MdTextBrowser.h"
+
+#include <QApplication>
+#include <QBuffer>
+#include <QClipboard>
+#include <QContextMenuEvent>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QLabel>
+#include <QMenu>
+#include <QMimeData>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPainter>
+#include <QRegularExpression>
+#include <QResizeEvent>
+#include <QScrollBar>
+#include <QSvgRenderer>
+#include <QTextDocument>
+#include <QWheelEvent>
+
+namespace {
+
+constexpr int kMaxColumnPx = 880;
+constexpr qint64 kMaxRemoteImageBytes = 10 * 1024 * 1024;
+constexpr int kRemoteTimeoutMs = 10000;
+
+bool isHttpUrl(const QUrl &u)
+{
+    const QString s = u.scheme().toLower();
+    return s == QLatin1String("http") || s == QLatin1String("https");
+}
+
+bool looksLikeSvg(const QByteArray &data, const QString &hintPath)
+{
+    if (hintPath.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive) ||
+        hintPath.endsWith(QLatin1String(".svgz"), Qt::CaseInsensitive))
+        return true;
+    const QByteArray head = data.left(512).trimmed().toLower();
+    return head.contains("<svg");
+}
+
+} // namespace
+
+MdTextBrowser::MdTextBrowser(QWidget *parent)
+    : QTextBrowser(parent)
+{
+    setOpenLinks(false);
+    setOpenExternalLinks(false);
+    setFrameShape(QFrame::NoFrame);
+    setReadOnly(true);
+    setTextInteractionFlags(Qt::TextBrowserInteraction | Qt::TextSelectableByKeyboard);
+    setMouseTracking(true);
+    document()->setDocumentMargin(24);
+
+    m_linkPreview = new QLabel(this);
+    m_linkPreview->setVisible(false);
+    m_linkPreview->setAttribute(Qt::WA_TransparentForMouseEvents);
+
+    connect(this, &QTextBrowser::anchorClicked, this, &MdTextBrowser::linkActivated);
+    connect(this, QOverload<const QUrl &>::of(&QTextBrowser::highlighted), this, &MdTextBrowser::updateLinkPreview);
+}
+
+void MdTextBrowser::setBaseDir(const QString &dir)
+{
+    m_baseDir = dir;
+}
+
+void MdTextBrowser::setPaletteColors(const MdPalette &pal)
+{
+    m_pal = pal;
+    setStyleSheet(QStringLiteral("QTextBrowser { background-color: %1; color: %2; border: none; "
+                                 "selection-background-color: %3; }")
+                      .arg(pal.bg, pal.fg, pal.dark ? QStringLiteral("#264f78") : QStringLiteral("#b6d7ff")));
+    m_linkPreview->setStyleSheet(
+        QStringLiteral("QLabel { background-color: %1; color: %2; border: 1px solid %3; "
+                       "border-radius: 3px; padding: 2px 6px; font-size: 11px; }")
+            .arg(pal.codeBg, pal.muted, pal.border));
+}
+
+void MdTextBrowser::setLimitWidth(bool limit)
+{
+    if (m_limitWidth == limit)
+        return;
+    m_limitWidth = limit;
+    updateViewportColumn();
+    rescaleCachedImages();
+}
+
+void MdTextBrowser::setRemoteImagesEnabled(bool enabled)
+{
+    m_remoteImages = enabled;
+}
+
+void MdTextBrowser::setZoomPercent(int percent)
+{
+    m_zoom = qBound(30, percent, 400);
+    updateViewportColumn();
+}
+
+void MdTextBrowser::clearImageCaches()
+{
+    m_rawImages.clear();
+    m_pendingUrls.clear();
+    m_failedUrls.clear();
+}
+
+void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &opt)
+{
+    m_lastImageMaxW = maxImageWidth();
+    document()->clear();
+    document()->setDefaultStyleSheet(MarkdownRenderer::styleSheet(opt));
+    document()->setHtml(html);
+    updateViewportColumn();
+}
+
+int MdTextBrowser::maxImageWidth() const
+{
+    const int vw = viewport() ? viewport()->width() : width();
+    const int margin = int(document()->documentMargin()) * 2 + 8;
+    return qMax(120, vw - margin);
+}
+
+void MdTextBrowser::updateViewportColumn()
+{
+    if (!m_limitWidth) {
+        setViewportMargins(0, 0, 0, 0);
+        repositionLinkPreview();
+        return;
+    }
+    const int sbW = verticalScrollBar() && verticalScrollBar()->isVisible() ? verticalScrollBar()->width() : 0;
+    const int avail = width() - sbW;
+    const int col = qRound(kMaxColumnPx * qMax(1.0, m_zoom / 100.0));
+    const int side = avail > col ? (avail - col) / 2 : 0;
+    setViewportMargins(side, 0, side, 0);
+    repositionLinkPreview();
+}
+
+QImage MdTextBrowser::decodeImageData(const QByteArray &data, const QString &hintPath) const
+{
+    if (data.isEmpty())
+        return {};
+
+    if (looksLikeSvg(data, hintPath)) {
+        QSvgRenderer svg(data);
+        if (svg.isValid()) {
+            QSize sz = svg.defaultSize();
+            if (!sz.isValid() || sz.isEmpty())
+                sz = QSize(320, 120);
+            const qreal dpr = qMax<qreal>(1.0, devicePixelRatioF());
+            const int maxW = maxImageWidth();
+            if (sz.width() > maxW)
+                sz.scale(maxW, 100000, Qt::KeepAspectRatio);
+            QImage img(sz * dpr, QImage::Format_ARGB32_Premultiplied);
+            img.setDevicePixelRatio(dpr);
+            img.fill(Qt::transparent);
+            QPainter painter(&img);
+            svg.render(&painter, QRectF(QPointF(0, 0), QSizeF(sz)));
+            return img;
+        }
+    }
+
+    QBuffer buf;
+    buf.setData(data);
+    buf.open(QIODevice::ReadOnly);
+    QImageReader reader(&buf);
+    reader.setAutoTransform(true);
+    return reader.read();
+}
+
+QImage MdTextBrowser::scaleToFit(const QImage &src) const
+{
+    if (src.isNull())
+        return src;
+    const int maxW = maxImageWidth();
+    const qreal dpr = src.devicePixelRatio();
+    const int logicalW = qRound(src.width() / dpr);
+    if (logicalW <= maxW)
+        return src;
+    QImage scaled = src.scaledToWidth(qRound(maxW * dpr), Qt::SmoothTransformation);
+    scaled.setDevicePixelRatio(dpr);
+    return scaled;
+}
+
+QImage MdTextBrowser::placeholderImage(const QString &label) const
+{
+    const QString text = label.isEmpty() ? QStringLiteral("[image]") : label;
+    QFont f = font();
+    f.setPointSize(9);
+    const QFontMetrics fm(f);
+    const QSize sz(qBound(80, fm.horizontalAdvance(text) + 20, 320), fm.height() + 12);
+    QImage img(sz, QImage::Format_ARGB32_Premultiplied);
+    img.fill(QColor(m_pal.codeBg));
+    QPainter p(&img);
+    p.setPen(QColor(m_pal.border));
+    p.drawRect(0, 0, sz.width() - 1, sz.height() - 1);
+    p.setFont(f);
+    p.setPen(QColor(m_pal.muted));
+    p.drawText(img.rect(), Qt::AlignCenter, fm.elidedText(text, Qt::ElideMiddle, sz.width() - 12));
+    return img;
+}
+
+void MdTextBrowser::fetchRemoteImage(const QUrl &url, const QUrl &resourceKey)
+{
+    const QString key = resourceKey.toString();
+    if (m_pendingUrls.contains(key) || m_failedUrls.contains(key))
+        return;
+
+    if (!m_nam)
+        m_nam = new QNetworkAccessManager(this);
+
+    m_pendingUrls.insert(key);
+    QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("dc-mdview/1.0"));
+    req.setTransferTimeout(kRemoteTimeoutMs);
+
+    QNetworkReply *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 received, qint64) {
+        if (received > kMaxRemoteImageBytes)
+            reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, resourceKey, key]() {
+        reply->deleteLater();
+        m_pendingUrls.remove(key);
+
+        if (reply->error() != QNetworkReply::NoError) {
+            m_failedUrls.insert(key);
+            return;
+        }
+        const QByteArray data = reply->readAll();
+        if (data.size() > kMaxRemoteImageBytes) {
+            m_failedUrls.insert(key);
+            return;
+        }
+        const QImage img = decodeImageData(data, reply->url().path());
+        if (img.isNull()) {
+            m_failedUrls.insert(key);
+            return;
+        }
+        m_rawImages.insert(key, img);
+        document()->addResource(QTextDocument::ImageResource, resourceKey, scaleToFit(img));
+        document()->markContentsDirty(0, document()->characterCount());
+        viewport()->update();
+    });
+}
+
+QVariant MdTextBrowser::loadResource(int type, const QUrl &name)
+{
+    if (type != QTextDocument::ImageResource)
+        return QTextBrowser::loadResource(type, name);
+
+    const QString key = name.toString();
+    auto cached = m_rawImages.constFind(key);
+    if (cached != m_rawImages.constEnd())
+        return scaleToFit(*cached);
+
+    // Handle data: URIs (e.g. embedded base64 images)
+    if (name.scheme().compare(QLatin1String("data"), Qt::CaseInsensitive) == 0) {
+        const QString raw = name.toString();
+        const qsizetype comma = raw.indexOf(u',');
+        if (comma > 0) {
+            const QString meta = raw.left(comma);
+            QByteArray payload = raw.mid(comma + 1).toUtf8();
+            if (meta.contains(QLatin1String(";base64"), Qt::CaseInsensitive))
+                payload = QByteArray::fromBase64(payload);
+            else
+                payload = QUrl::fromPercentEncoding(payload).toUtf8();
+            const QString hint = meta.contains(QLatin1String("svg"), Qt::CaseInsensitive) ? QStringLiteral(".svg")
+                                                                                         : QString();
+            const QImage img = decodeImageData(payload, hint);
+            if (!img.isNull()) {
+                m_rawImages.insert(key, img);
+                return scaleToFit(img);
+            }
+        }
+        return placeholderImage(QStringLiteral("[invalid data image]"));
+    }
+
+    // Handle protocol-relative URLs (//example.com/img.png)
+    QUrl effectiveUrl = name;
+    if (key.startsWith(QLatin1String("//")))
+        effectiveUrl = QUrl(QStringLiteral("https:") + key);
+
+    if (isHttpUrl(effectiveUrl)) {
+        if (!m_remoteImages)
+            return placeholderImage(QStringLiteral("[remote image disabled]"));
+        fetchRemoteImage(effectiveUrl, name);
+        return placeholderImage(QStringLiteral("Loading image..."));
+    }
+
+    // Local file path
+    QString localPath;
+    if (effectiveUrl.isLocalFile()) {
+        localPath = effectiveUrl.toLocalFile();
+    } else {
+        QString rel = QUrl::fromPercentEncoding(effectiveUrl.path().toUtf8());
+        if (rel.isEmpty())
+            rel = QUrl::fromPercentEncoding(key.toUtf8());
+        if (QFileInfo(rel).isAbsolute())
+            localPath = rel;
+        else if (!m_baseDir.isEmpty())
+            localPath = QDir(m_baseDir).filePath(rel);
+        else
+            localPath = rel;
+    }
+
+    QFile f(localPath);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QImage img = decodeImageData(f.readAll(), localPath);
+        if (!img.isNull()) {
+            m_rawImages.insert(key, img);
+            return scaleToFit(img);
+        }
+    }
+
+    return placeholderImage(QFileInfo(localPath).fileName());
+}
+
+void MdTextBrowser::rescaleCachedImages()
+{
+    if (m_rawImages.isEmpty())
+        return;
+    const int newW = maxImageWidth();
+    if (qAbs(newW - m_lastImageMaxW) < 16)
+        return;
+    m_lastImageMaxW = newW;
+    for (auto it = m_rawImages.constBegin(); it != m_rawImages.constEnd(); ++it)
+        document()->addResource(QTextDocument::ImageResource, QUrl(it.key()), scaleToFit(it.value()));
+    document()->markContentsDirty(0, document()->characterCount());
+    viewport()->update();
+}
+
+void MdTextBrowser::resizeEvent(QResizeEvent *event)
+{
+    QTextBrowser::resizeEvent(event);
+    updateViewportColumn();
+    rescaleCachedImages();
+}
+
+void MdTextBrowser::wheelEvent(QWheelEvent *event)
+{
+    if (event->modifiers() & Qt::ControlModifier) {
+        const int delta = event->angleDelta().y();
+        if (delta != 0) {
+            emit zoomStepRequested(delta > 0 ? 1 : -1);
+            event->accept();
+            return;
+        }
+    }
+    QTextBrowser::wheelEvent(event);
+}
+
+void MdTextBrowser::contextMenuEvent(QContextMenuEvent *event)
+{
+    QMenu menu(this);
+
+    const QString anchor = anchorAt(event->pos());
+    if (!anchor.isEmpty()) {
+        menu.addAction(tr("Open Link"), this, [this, anchor]() { emit linkActivated(QUrl(anchor)); });
+        menu.addAction(tr("Copy Link Address"), this,
+                       [anchor]() { QApplication::clipboard()->setText(anchor); });
+        menu.addSeparator();
+    }
+
+    QAction *copyAct = menu.addAction(tr("Copy"), this, &QTextBrowser::copy);
+    copyAct->setEnabled(textCursor().hasSelection());
+    menu.addAction(tr("Select All"), this, &QTextBrowser::selectAll);
+    menu.addSeparator();
+    menu.addAction(tr("Copy Rendered HTML"), this, &MdTextBrowser::copyHtmlToClipboard);
+    menu.addAction(tr("Copy Markdown Source"), this, &MdTextBrowser::copySourceRequested);
+    menu.addSeparator();
+    menu.addAction(tr("Toggle Raw Source"), this, &MdTextBrowser::toggleSourceRequested);
+    menu.addAction(tr("Reload File"), this, &MdTextBrowser::reloadRequested);
+    menu.addAction(tr("Open in Default Application"), this, &MdTextBrowser::openExternalRequested);
+
+    menu.exec(event->globalPos());
+}
+
+void MdTextBrowser::copyHtmlToClipboard() const
+{
+    auto *mime = new QMimeData;
+    mime->setHtml(document()->toHtml());
+    mime->setText(document()->toPlainText());
+    QApplication::clipboard()->setMimeData(mime);
+}
+
+void MdTextBrowser::updateLinkPreview(const QUrl &url)
+{
+    m_hoveredUrl = url;
+    if (url.isEmpty()) {
+        m_linkPreview->setVisible(false);
+        return;
+    }
+    const QString text = url.toString();
+    m_linkPreview->setText(fontMetrics().elidedText(text, Qt::ElideMiddle, qMax(120, width() - 40)));
+    m_linkPreview->adjustSize();
+    repositionLinkPreview();
+    m_linkPreview->setVisible(true);
+    m_linkPreview->raise();
+}
+
+void MdTextBrowser::repositionLinkPreview()
+{
+    if (!m_linkPreview)
+        return;
+    const int sbH = horizontalScrollBar() && horizontalScrollBar()->isVisible() ? horizontalScrollBar()->height() : 0;
+    const int y = height() - m_linkPreview->height() - sbH - 6;
+    m_linkPreview->move(8, qMax(4, y));
+}

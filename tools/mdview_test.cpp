@@ -1,0 +1,167 @@
+#include "wlxplugin.h"
+
+#include <QApplication>
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QMainWindow>
+#include <QPixmap>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QTimer>
+
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+
+using FnDetect = void (*)(char *, int);
+using FnSetParams = void (*)(ListDefaultParamStruct *);
+using FnLoad = HANDLE (*)(HWND, char *, int);
+using FnLoadNext = int (*)(HWND, HWND, char *, int);
+using FnClose = void (*)(HWND);
+using FnSendCmd = int (*)(HWND, int, int);
+using FnSearch = int (*)(HWND, char *, int);
+
+int main(int argc, char *argv[])
+{
+    QApplication app(argc, argv);
+
+    QString pluginPath = QCoreApplication::applicationDirPath() + QStringLiteral("/mdview.wlx");
+    QString mdFile;
+    QString screenshotPath;
+    bool darkMode = false;
+    bool showToc = false;
+    int scrollPct = 0;
+    int width = 1100;
+    int height = 900;
+
+    for (int i = 1; i < argc; ++i) {
+        const QString a = QString::fromLocal8Bit(argv[i]);
+        if (a == QLatin1String("--plugin") && i + 1 < argc)
+            pluginPath = QString::fromLocal8Bit(argv[++i]);
+        else if (a == QLatin1String("--screenshot") && i + 1 < argc)
+            screenshotPath = QString::fromLocal8Bit(argv[++i]);
+        else if (a == QLatin1String("--dark"))
+            darkMode = true;
+        else if (a == QLatin1String("--toc"))
+            showToc = true;
+        else if (a == QLatin1String("--scroll") && i + 1 < argc)
+            scrollPct = QString::fromLocal8Bit(argv[++i]).toInt();
+        else if (a == QLatin1String("--width") && i + 1 < argc)
+            width = QString::fromLocal8Bit(argv[++i]).toInt();
+        else if (a == QLatin1String("--height") && i + 1 < argc)
+            height = QString::fromLocal8Bit(argv[++i]).toInt();
+        else if (!a.startsWith(u'-'))
+            mdFile = a;
+    }
+
+    if (mdFile.isEmpty()) {
+        std::fprintf(stderr, "Usage: %s <file.md> [--plugin path] [--screenshot out.png] [--dark] [--toc]\n", argv[0]);
+        return 2;
+    }
+
+    void *lib = dlopen(pluginPath.toUtf8().constData(), RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        std::fprintf(stderr, "dlopen failed: %s\n", dlerror());
+        return 1;
+    }
+
+    auto sym = [lib](const char *name) {
+        void *p = dlsym(lib, name);
+        if (!p)
+            std::fprintf(stderr, "Missing symbol: %s\n", name);
+        return p;
+    };
+
+    auto fnDetect = reinterpret_cast<FnDetect>(sym("ListGetDetectString"));
+    auto fnSetParams = reinterpret_cast<FnSetParams>(sym("ListSetDefaultParams"));
+    auto fnLoad = reinterpret_cast<FnLoad>(sym("ListLoad"));
+    auto fnLoadNext = reinterpret_cast<FnLoadNext>(sym("ListLoadNext"));
+    auto fnClose = reinterpret_cast<FnClose>(sym("ListCloseWindow"));
+    auto fnSendCmd = reinterpret_cast<FnSendCmd>(sym("ListSendCommand"));
+    auto fnSearch = reinterpret_cast<FnSearch>(sym("ListSearchText"));
+    if (!fnDetect || !fnSetParams || !fnLoad || !fnLoadNext || !fnClose || !fnSendCmd || !fnSearch)
+        return 1;
+
+    char detect[512]{};
+    fnDetect(detect, sizeof(detect));
+    std::printf("DetectString: %s\n", detect);
+
+    QTemporaryDir tmpDir;
+    ListDefaultParamStruct dps{};
+    dps.size = sizeof(dps);
+    dps.PluginInterfaceVersionLow = 0;
+    dps.PluginInterfaceVersionHi = 2;
+    const QByteArray iniName = tmpDir.filePath(QStringLiteral("doublecmd.ini")).toUtf8();
+    std::strncpy(dps.DefaultIniName, iniName.constData(), MAX_PATH - 1);
+    fnSetParams(&dps);
+
+    if (showToc || darkMode) {
+        QSettings ini(tmpDir.filePath(QStringLiteral("mdview.ini")), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("MDView"));
+        ini.setValue(QStringLiteral("Toc"), showToc);
+        ini.setValue(QStringLiteral("Theme"), darkMode ? 2 : 1);
+    }
+
+    QMainWindow win;
+    win.setWindowTitle(QStringLiteral("dc-mdview test — ") + QFileInfo(mdFile).fileName());
+    auto *host = new QWidget(&win);
+    win.setCentralWidget(host);
+    win.resize(width, height);
+    win.show();
+    QApplication::processEvents();
+
+    QByteArray pathUtf8 = QFileInfo(mdFile).absoluteFilePath().toUtf8();
+    const int flags = darkMode ? lcp_darkmode : 0;
+
+    QElapsedTimer timer;
+    timer.start();
+    HANDLE h = fnLoad(host, pathUtf8.data(), flags);
+    const qint64 coldUs = timer.nsecsElapsed() / 1000;
+    if (!h) {
+        std::fprintf(stderr, "ListLoad returned NULL for %s\n", pathUtf8.constData());
+        return 1;
+    }
+    std::printf("Cold ListLoad: %.2f ms\n", coldUs / 1000.0);
+
+    // Measure warm ListLoadNext (Ctrl+Q / N/P switching)
+    timer.restart();
+    const int nextRes = fnLoadNext(host, h, pathUtf8.data(), flags);
+    const qint64 warmUs = timer.nsecsElapsed() / 1000;
+    std::printf("Warm ListLoadNext: %.2f ms (rc=%d)\n", warmUs / 1000.0, nextRes);
+
+    // Smoke-test WLX search and scroll commands
+    QByteArray q = "Markdown";
+    const int searchRc = fnSearch(h, q.data(), lcs_findfirst);
+    std::printf("ListSearchText(\"Markdown\"): rc=%d\n", searchRc);
+
+    // Reload cleanly for unhighlighted screenshot, then scroll to requested %
+    if (!screenshotPath.isEmpty()) {
+        fnLoadNext(host, h, pathUtf8.data(), flags);
+        fnSendCmd(h, lc_setpercent, scrollPct);
+    } else {
+        fnSendCmd(h, lc_setpercent, 0);
+    }
+    QApplication::processEvents();
+
+    if (!screenshotPath.isEmpty()) {
+        QTimer::singleShot(100, [&]() {
+            const QPixmap pm = win.grab();
+            const bool ok = pm.save(screenshotPath);
+            std::printf("Saved screenshot %s: %s (%dx%d)\n", screenshotPath.toUtf8().constData(),
+                        ok ? "OK" : "FAIL", pm.width(), pm.height());
+            fnClose(h);
+            app.quit();
+        });
+        const int rc = app.exec();
+        dlclose(lib);
+        return rc;
+    }
+
+    const int rc = app.exec();
+    fnClose(h);
+    dlclose(lib);
+    return rc;
+}
