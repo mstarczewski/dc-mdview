@@ -1,10 +1,26 @@
+# Build artifacts
 build/
 build-*/
 CMakeUserPresets.json
-.cache/
+compile_commands.json
 *.o
+*.obj
 *.so
+*.so.*
+*.a
 *.wlx
+*.wlx64
+
+# Editor & IDE metadata
+.cache/
+.clangd/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local temporary screenshots (keep repository sample & doc assets)
 *.png
 !samples/*.png
-*~
+!docs/*.png

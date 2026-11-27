@@ -171,8 +171,10 @@ public:
 
     QList<ListState> lists;
     QStringList admonitions;
+#ifdef MD_FLAG_FOOTNOTES
     QList<unsigned> footnoteIds;
     QList<MD_SPAN_FOOTNOTE_REF_DETAIL> footnoteRefs;
+#endif
 
     QList<TocEntry> toc;
     QHash<QString, int> slugCount;
@@ -328,6 +330,7 @@ public:
             out() += tag;
             break;
         }
+#ifdef MD_FLAG_FOOTNOTES
         case MD_BLOCK_FOOTNOTE_DEF_SECTION:
             out() += ruleHtml(18, 10, 1) + QStringLiteral("<div style=\"font-size:") + pt(o, 0.88) +
                      QStringLiteral(";\">");
@@ -336,10 +339,13 @@ public:
             footnoteIds.append(static_cast<MD_BLOCK_FOOTNOTE_DEF_DETAIL *>(detail)->id);
             push();
             break;
+#endif
+#ifdef MD_FLAG_ADMONITIONS
         case MD_BLOCK_ADMONITION:
             admonitions.append(attrToString(static_cast<MD_BLOCK_ADMONITION_DETAIL *>(detail)->type).toLower());
             push();
             break;
+#endif
         default:
             break;
         }
@@ -426,6 +432,7 @@ public:
         case MD_BLOCK_TD:
             out() += QStringLiteral("</td>");
             break;
+#ifdef MD_FLAG_FOOTNOTES
         case MD_BLOCK_FOOTNOTE_DEF_SECTION:
             out() += QStringLiteral("</div>");
             break;
@@ -448,6 +455,8 @@ public:
             }
             break;
         }
+#endif
+#ifdef MD_FLAG_ADMONITIONS
         case MD_BLOCK_ADMONITION: {
             const QString inner = pop();
             const QString kind = admonitions.takeLast();
@@ -475,6 +484,7 @@ public:
             out() += sideBox(color, head + inner);
             break;
         }
+#endif
         default:
             break;
         }
@@ -521,7 +531,9 @@ public:
                 out() += QStringLiteral("<code style=\"background-color:") + p.inlineCodeBg +
                          QStringLiteral(";\">&#x2009;");
             break;
+#ifdef MD_FLAG_INSERT
         case MD_SPAN_INS:
+#endif
         case MD_SPAN_U:
             out() += QStringLiteral("<u>");
             break;
@@ -541,23 +553,33 @@ public:
             ++linkDepth;
             break;
         }
+#ifdef MD_FLAG_SPOILERS
         case MD_SPAN_SPOILER:
             out() += QStringLiteral("<span style=\"background-color:") + p.border + QStringLiteral("; color:") +
                      p.border + QStringLiteral(";\">");
             break;
+#endif
+#ifdef MD_FLAG_SUPERSCRIPTS
         case MD_SPAN_SUPERSCRIPT:
             out() += QStringLiteral("<sup>");
             break;
+#endif
+#ifdef MD_FLAG_SUBSCRIPTS
         case MD_SPAN_SUBSCRIPT:
             out() += QStringLiteral("<sub>");
             break;
+#endif
+#ifdef MD_FLAG_FOOTNOTES
         case MD_SPAN_FOOTNOTE_REF:
             footnoteRefs.append(*static_cast<MD_SPAN_FOOTNOTE_REF_DETAIL *>(detail));
             push();
             break;
+#endif
+#ifdef MD_FLAG_HIGHLIGHT
         case MD_SPAN_MARK:
             out() += QStringLiteral("<span style=\"background-color:") + p.markBg + QStringLiteral(";\">");
             break;
+#endif
         default:
             break;
         }
@@ -598,7 +620,9 @@ public:
         case MD_SPAN_CODE:
             out() += (headingLevel > 0) ? QStringLiteral("</code>") : QStringLiteral("&#x2009;</code>");
             break;
+#ifdef MD_FLAG_INSERT
         case MD_SPAN_INS:
+#endif
         case MD_SPAN_U:
             out() += QStringLiteral("</u>");
             break;
@@ -610,16 +634,27 @@ public:
             inMath = false;
             out() += MathRenderer::toHtml(mathText, mathDisplay, o);
             break;
+#ifdef MD_FLAG_SPOILERS
         case MD_SPAN_SPOILER:
+#endif
+#ifdef MD_FLAG_HIGHLIGHT
         case MD_SPAN_MARK:
+#endif
+#if defined(MD_FLAG_SPOILERS) || defined(MD_FLAG_HIGHLIGHT)
             out() += QStringLiteral("</span>");
             break;
+#endif
+#ifdef MD_FLAG_SUPERSCRIPTS
         case MD_SPAN_SUPERSCRIPT:
             out() += QStringLiteral("</sup>");
             break;
+#endif
+#ifdef MD_FLAG_SUBSCRIPTS
         case MD_SPAN_SUBSCRIPT:
             out() += QStringLiteral("</sub>");
             break;
+#endif
+#ifdef MD_FLAG_FOOTNOTES
         case MD_SPAN_FOOTNOTE_REF: {
             pop();
             const MD_SPAN_FOOTNOTE_REF_DETAIL d = footnoteRefs.takeLast();
@@ -631,6 +666,7 @@ public:
                      QStringLiteral("]</a></sup>");
             break;
         }
+#endif
         default:
             break;
         }
@@ -789,8 +825,22 @@ RenderResult MarkdownRenderer::render(const QByteArray &utf8, const RenderOption
 
     MD_PARSER parser{};
     parser.abi_version = 0;
-    parser.flags = MD_DIALECT_GITHUB | MD_FLAG_LATEXMATHSPANS | MD_FLAG_WIKILINKS | MD_FLAG_HIGHLIGHT |
-                   MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS | MD_FLAG_SPOILERS | MD_FLAG_INSERT;
+    parser.flags = MD_DIALECT_GITHUB | MD_FLAG_LATEXMATHSPANS | MD_FLAG_WIKILINKS;
+#ifdef MD_FLAG_HIGHLIGHT
+    parser.flags |= MD_FLAG_HIGHLIGHT;
+#endif
+#ifdef MD_FLAG_SUPERSCRIPTS
+    parser.flags |= MD_FLAG_SUPERSCRIPTS;
+#endif
+#ifdef MD_FLAG_SUBSCRIPTS
+    parser.flags |= MD_FLAG_SUBSCRIPTS;
+#endif
+#ifdef MD_FLAG_SPOILERS
+    parser.flags |= MD_FLAG_SPOILERS;
+#endif
+#ifdef MD_FLAG_INSERT
+    parser.flags |= MD_FLAG_INSERT;
+#endif
     parser.enter_block = cbEnterBlock;
     parser.leave_block = cbLeaveBlock;
     parser.enter_span = cbEnterSpan;

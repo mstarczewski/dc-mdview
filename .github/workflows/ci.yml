@@ -1,0 +1,71 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-qt6:
+    name: Linux (x86_64 Qt6)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git cmake ninja qt6-base qt6-svg md4c syntax-highlighting \
+            ttf-dejavu noto-fonts
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build mdview.wlx and test host
+        run: cmake --build build
+
+      - name: Verify exported WLX symbols
+        run: |
+          nm -D --defined-only build/mdview.wlx | grep " T List"
+          for sym in ListGetDetectString ListSetDefaultParams ListLoad ListLoadNext ListCloseWindow ListSendCommand ListSearchText ListPrint; do
+            nm -D --defined-only build/mdview.wlx | grep -q " T ${sym}$"
+          done
+
+      - name: Run headless WLX & UX regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./build/mdview_test samples/showcase.md --test-esc
+          ./build/mdview_test samples/test_all.md --width 1600 --height 900 --test-esc
+
+      - name: Package release artifact
+        run: |
+          mkdir -p dist/dc-mdview
+          cp build/mdview.wlx LICENSE README.md dist/dc-mdview/
+          tar -czf dc-mdview-linux-x86_64-qt6.tar.gz -C dist dc-mdview
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dc-mdview-linux-x86_64-qt6
+          path: |
+            build/mdview.wlx
+            dc-mdview-linux-x86_64-qt6.tar.gz
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dc-mdview-linux-x86_64-qt6.tar.gz
+            build/mdview.wlx
