@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPalette>
+#include <QPointer>
 #include <QPrintDialog>
 #include <QPrinter>
 #include <QRegularExpression>
@@ -322,6 +323,45 @@ void MdViewerWidget::setupShortcuts()
     bind(QKeySequence(Qt::Key_F5), &MdViewerWidget::reloadCurrentFile);
     bind(QKeySequence(Qt::ALT | Qt::Key_Left), &MdViewerWidget::navigateBack);
     bind(QKeySequence(Qt::ALT | Qt::Key_Right), &MdViewerWidget::navigateForward);
+    bind(QKeySequence(Qt::Key_Escape), &MdViewerWidget::handleEscape);
+}
+
+bool MdViewerWidget::isStandaloneViewerWindow() const
+{
+    const QWidget *top = window();
+    if (!top || top == this)
+        return false;
+
+    const QString obj = top->objectName();
+    if (obj.compare(QLatin1String("frmMain"), Qt::CaseInsensitive) == 0)
+        return false;
+    if (obj.compare(QLatin1String("frmViewer"), Qt::CaseInsensitive) == 0)
+        return true;
+
+    // Never treat Double Commander's main window (Ctrl+Q QuickView) as standalone
+    if (top->windowTitle().startsWith(QLatin1String("Double Commander"), Qt::CaseInsensitive))
+        return false;
+
+    // In QuickView (Ctrl+Q), the viewer occupies only one file panel (~50% width).
+    // In F3 Lister, the viewer spans nearly the entire window width.
+    const int refW = parentWidget() ? parentWidget()->width() : width();
+    return top->width() > 0 && refW >= top->width() - 40;
+}
+
+void MdViewerWidget::handleEscape()
+{
+    if (m_findBar->isVisible()) {
+        closeFindBar();
+        return;
+    }
+
+    if (isStandaloneViewerWindow()) {
+        QPointer<QWidget> top(window());
+        QTimer::singleShot(0, top, [top]() {
+            if (top)
+                top->close();
+        });
+    }
 }
 
 bool MdViewerWidget::isDarkActive() const
@@ -403,7 +443,16 @@ bool MdViewerWidget::loadFile(const QString &path, int showFlags)
     applyShowFlags(showFlags);
     m_history.clear();
     m_historyIndex = -1;
-    return openPathInternal(path, QString(), true);
+    const bool ok = openPathInternal(path, QString(), true);
+    if (ok) {
+        // In standalone F3 viewer, focus the document so keyboard scrolling and
+        // Esc work immediately; in Ctrl+Q QuickView, leave focus on DC's file panel.
+        QTimer::singleShot(0, this, [this]() {
+            if (isStandaloneViewerWindow() && !m_findBar->isVisible())
+                m_browser->setFocus();
+        });
+    }
+    return ok;
 }
 
 void MdViewerWidget::applyShowFlags(int showFlags)
@@ -941,13 +990,11 @@ bool MdViewerWidget::eventFilter(QObject *watched, QEvent *event)
 
 void MdViewerWidget::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_Escape && m_findBar->isVisible()) {
-        closeFindBar();
+    if (event->key() == Qt::Key_Escape) {
+        handleEscape();
         event->accept();
         return;
     }
-    // Let unhandled keys (including Esc when find bar is closed) bubble up to
-    // Double Commander's Lister window.
     event->ignore();
 }
 

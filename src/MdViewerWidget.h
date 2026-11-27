@@ -86,6 +86,8 @@ private:
 
     void openFindBar();
     void closeFindBar();
+    void handleEscape();
+    bool isStandaloneViewerWindow() const;
     void runFindBarSearch(bool backwards, bool fromStart);
     void highlightAllMatches(const QString &query, bool matchCase, bool wholeWords);
 

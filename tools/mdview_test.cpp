@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QKeyEvent>
 #include <QMainWindow>
 #include <QPixmap>
 #include <QSettings>
@@ -33,6 +34,7 @@ int main(int argc, char *argv[])
     QString screenshotPath;
     bool darkMode = false;
     bool showToc = false;
+    bool testEsc = false;
     int scrollPct = 0;
     int width = 1100;
     int height = 900;
@@ -47,6 +49,8 @@ int main(int argc, char *argv[])
             darkMode = true;
         else if (a == QLatin1String("--toc"))
             showToc = true;
+        else if (a == QLatin1String("--test-esc"))
+            testEsc = true;
         else if (a == QLatin1String("--scroll") && i + 1 < argc)
             scrollPct = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (a == QLatin1String("--width") && i + 1 < argc)
@@ -156,6 +160,27 @@ int main(int argc, char *argv[])
             app.quit();
         });
         const int rc = app.exec();
+        dlclose(lib);
+        return rc;
+    }
+
+    if (testEsc) {
+        QTimer::singleShot(50, [&]() {
+            QWidget *target = QApplication::focusWidget();
+            if (!target)
+                target = &win;
+            QKeyEvent ev(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QApplication::sendEvent(target, &ev);
+        });
+        QTimer::singleShot(500, [&]() {
+            if (win.isVisible()) {
+                std::fprintf(stderr, "FAIL: Esc did not close viewer window!\n");
+                app.exit(1);
+            }
+        });
+        const int rc = app.exec();
+        std::printf("Esc close test: %s\n", rc == 0 ? "PASS" : "FAIL");
+        fnClose(h);
         dlclose(lib);
         return rc;
     }
