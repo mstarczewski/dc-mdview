@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QList>
+#include <QPointer>
 #include <QString>
 #include <QUrl>
 #include <QWidget>
@@ -47,6 +48,7 @@ public:
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void showEvent(QShowEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 
@@ -88,6 +90,8 @@ private:
     void closeFindBar();
     void handleEscape();
     bool isStandaloneViewerWindow() const;
+    void attachStandaloneWindowFilter();
+    bool handleViewerKeyEvent(QKeyEvent *ke, bool fromOuterWindow);
     void runFindBarSearch(bool backwards, bool fromStart);
     void highlightAllMatches(const QString &query, bool matchCase, bool wholeWords);
 
@@ -136,4 +140,5 @@ private:
 
     // Last search state for WLX ListSearchText
     QString m_lastWlxQuery;
+    QPointer<QWidget> m_watchedTopWindow;
 };

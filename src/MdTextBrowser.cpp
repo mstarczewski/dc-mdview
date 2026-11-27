@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMimeData>
@@ -22,6 +23,7 @@
 #include <QStyle>
 #include <QSvgRenderer>
 #include <QTextDocument>
+#include <QTextFrame>
 #include <QTimer>
 #include <QWheelEvent>
 
@@ -55,9 +57,9 @@ MdTextBrowser::MdTextBrowser(QWidget *parent)
     setOpenExternalLinks(false);
     setFrameShape(QFrame::NoFrame);
     setReadOnly(true);
-    setTextInteractionFlags(Qt::TextBrowserInteraction | Qt::TextSelectableByKeyboard);
+    setTextInteractionFlags(Qt::TextBrowserInteraction);
     setMouseTracking(true);
-    document()->setDocumentMargin(24);
+    document()->setDocumentMargin(0);
 
     m_linkPreview = new QLabel(this);
     m_linkPreview->setVisible(false);
@@ -124,7 +126,7 @@ void MdTextBrowser::setLimitWidth(bool limit)
     if (m_limitWidth == limit)
         return;
     m_limitWidth = limit;
-    updateViewportColumn();
+    updateColumnMargins();
     rescaleCachedImages(true);
 }
 
@@ -136,7 +138,7 @@ void MdTextBrowser::setRemoteImagesEnabled(bool enabled)
 void MdTextBrowser::setZoomPercent(int percent)
 {
     m_zoom = qBound(30, percent, 400);
-    updateViewportColumn();
+    updateColumnMargins();
 }
 
 void MdTextBrowser::clearImageCaches()
@@ -149,52 +151,57 @@ void MdTextBrowser::clearImageCaches()
 
 int MdTextBrowser::effectiveColumnWidth() const
 {
-    const int sbExtent = style() ? style()->pixelMetric(QStyle::PM_ScrollBarExtent) : 16;
-    const int sbW = verticalScrollBar() ? qMax(verticalScrollBar()->sizeHint().width(), sbExtent) : sbExtent;
-    const int w = width();
-    if (w <= 40)
-        return kMaxColumnPx; // sensible default before initial layout/show
-    const int avail = qMax(160, w - sbW);
+    const int vw = viewport() && viewport()->width() > 40 ? viewport()->width() : width();
+    if (vw <= 40)
+        return kMaxColumnPx;
     if (m_limitWidth) {
         const int col = qRound(kMaxColumnPx * qMax(1.0, m_zoom / 100.0));
-        return qMin(avail, col);
+        return qMin(vw - 48, col);
     }
-    return avail;
+    return qMax(160, vw - 48);
 }
 
 int MdTextBrowser::maxImageWidth() const
 {
-    const int col = effectiveColumnWidth();
-    const int margin = int(document()->documentMargin()) * 2 + 12;
-    return qMax(120, col - margin);
+    return qMax(120, effectiveColumnWidth() - 16);
 }
 
-void MdTextBrowser::updateViewportColumn()
+void MdTextBrowser::updateColumnMargins()
 {
-    if (!m_limitWidth) {
-        setViewportMargins(0, 0, 0, 0);
-        repositionLinkPreview();
+    // Center the reading column via QTextFrameFormat instead of setViewportMargins
+    // so viewport() covers 100% of the area and mouse-wheel scrolling works everywhere.
+    QTextFrame *root = document() ? document()->rootFrame() : nullptr;
+    if (!root)
         return;
+
+    const int vw = viewport() && viewport()->width() > 40 ? viewport()->width() : width();
+    int side = 24;
+    if (m_limitWidth && vw > 0) {
+        const int col = qRound(kMaxColumnPx * qMax(1.0, m_zoom / 100.0));
+        if (vw > col + 48)
+            side = (vw - col) / 2;
     }
-    const int sbExtent = style() ? style()->pixelMetric(QStyle::PM_ScrollBarExtent) : 16;
-    const int sbW = (verticalScrollBar() && verticalScrollBar()->isVisible())
-                        ? qMax(verticalScrollBar()->width(), sbExtent)
-                        : sbExtent;
-    const int avail = width() - sbW;
-    const int col = qRound(kMaxColumnPx * qMax(1.0, m_zoom / 100.0));
-    const int side = avail > col ? (avail - col) / 2 : 0;
-    setViewportMargins(side, 0, side, 0);
+
+    QTextFrameFormat fmt = root->frameFormat();
+    if (qAbs(fmt.leftMargin() - side) > 0.5 || qAbs(fmt.rightMargin() - side) > 0.5 ||
+        qAbs(fmt.topMargin() - 20.0) > 0.5 || qAbs(fmt.bottomMargin() - 24.0) > 0.5) {
+        fmt.setLeftMargin(side);
+        fmt.setRightMargin(side);
+        fmt.setTopMargin(20);
+        fmt.setBottomMargin(24);
+        root->setFrameFormat(fmt);
+    }
     repositionLinkPreview();
 }
 
 void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &opt)
 {
-    updateViewportColumn();
     m_lastImageMaxW = maxImageWidth();
     document()->clear();
+    document()->setDocumentMargin(0);
     document()->setDefaultStyleSheet(MarkdownRenderer::styleSheet(opt));
     document()->setHtml(html);
-    updateViewportColumn();
+    updateColumnMargins();
     if (viewport() && viewport()->width() > 40)
         document()->setTextWidth(viewport()->width());
 }
@@ -445,7 +452,7 @@ void MdTextBrowser::showEvent(QShowEvent *event)
 {
     QTextBrowser::showEvent(event);
     QTimer::singleShot(0, this, [this]() {
-        updateViewportColumn();
+        updateColumnMargins();
         rescaleCachedImages(true);
     });
 }
@@ -453,8 +460,61 @@ void MdTextBrowser::showEvent(QShowEvent *event)
 void MdTextBrowser::resizeEvent(QResizeEvent *event)
 {
     QTextBrowser::resizeEvent(event);
-    updateViewportColumn();
+    updateColumnMargins();
     rescaleCachedImages(false);
+}
+
+void MdTextBrowser::keyPressEvent(QKeyEvent *event)
+{
+    const Qt::KeyboardModifiers mods = event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+    if (mods == Qt::NoModifier) {
+        QScrollBar *sb = verticalScrollBar();
+        switch (event->key()) {
+        case Qt::Key_PageDown:
+            if (sb)
+                sb->triggerAction(QAbstractSlider::SliderPageStepAdd);
+            event->accept();
+            return;
+        case Qt::Key_PageUp:
+            if (sb)
+                sb->triggerAction(QAbstractSlider::SliderPageStepSub);
+            event->accept();
+            return;
+        case Qt::Key_Space:
+            if (sb) {
+                const bool up = (event->modifiers() & Qt::ShiftModifier) != 0;
+                sb->triggerAction(up ? QAbstractSlider::SliderPageStepSub : QAbstractSlider::SliderPageStepAdd);
+            }
+            event->accept();
+            return;
+        case Qt::Key_Down:
+            if (sb)
+                sb->setValue(sb->value() + qMax(36, fontMetrics().height() * 3));
+            event->accept();
+            return;
+        case Qt::Key_Up:
+            if (sb)
+                sb->setValue(sb->value() - qMax(36, fontMetrics().height() * 3));
+            event->accept();
+            return;
+        case Qt::Key_Home:
+            if (sb)
+                sb->setValue(sb->minimum());
+            event->accept();
+            return;
+        case Qt::Key_End:
+            if (sb)
+                sb->setValue(sb->maximum());
+            event->accept();
+            return;
+        case Qt::Key_Escape:
+            event->ignore();
+            return;
+        default:
+            break;
+        }
+    }
+    QTextBrowser::keyPressEvent(event);
 }
 
 void MdTextBrowser::wheelEvent(QWheelEvent *event)

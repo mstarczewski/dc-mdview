@@ -43,11 +43,12 @@ protected:
     QVariant loadResource(int type, const QUrl &name) override;
     void showEvent(QShowEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
-    void updateViewportColumn();
+    void updateColumnMargins();
     int effectiveColumnWidth() const;
     int maxImageWidth() const;
     QImage renderSvg(const QByteArray &svgData) const;

@@ -111,6 +111,8 @@ MdViewerWidget::MdViewerWidget(QWidget *parent)
 
 MdViewerWidget::~MdViewerWidget()
 {
+    if (m_watchedTopWindow)
+        m_watchedTopWindow->removeEventFilter(this);
     if (parentWidget())
         parentWidget()->removeEventFilter(this);
 }
@@ -304,6 +306,8 @@ void MdViewerWidget::setupUi()
     connect(btnClose, &QToolButton::clicked, this, &MdViewerWidget::closeFindBar);
 
     m_findEdit->installEventFilter(this);
+    m_browser->installEventFilter(this);
+    m_tocTree->installEventFilter(this);
 }
 
 void MdViewerWidget::setupShortcuts()
@@ -1013,16 +1017,145 @@ bool MdViewerWidget::printDocument()
     return true;
 }
 
+void MdViewerWidget::attachStandaloneWindowFilter()
+{
+    if (!isStandaloneViewerWindow())
+        return;
+    QWidget *top = window();
+    if (!top || top == this || top == m_watchedTopWindow)
+        return;
+    if (m_watchedTopWindow)
+        m_watchedTopWindow->removeEventFilter(this);
+    m_watchedTopWindow = top;
+    m_watchedTopWindow->installEventFilter(this);
+}
+
+bool MdViewerWidget::handleViewerKeyEvent(QKeyEvent *ke, bool fromOuterWindow)
+{
+    const Qt::KeyboardModifiers mods = ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+    const int key = ke->key();
+
+    if (mods == Qt::ControlModifier) {
+        if (key == Qt::Key_F) {
+            openFindBar();
+            return true;
+        }
+        if (key == Qt::Key_T) {
+            toggleToc();
+            return true;
+        }
+        if (key == Qt::Key_U) {
+            toggleSource();
+            return true;
+        }
+        if (key == Qt::Key_Plus || key == Qt::Key_Equal) {
+            adjustZoom(1);
+            return true;
+        }
+        if (key == Qt::Key_Minus) {
+            adjustZoom(-1);
+            return true;
+        }
+        if (key == Qt::Key_0) {
+            resetZoom();
+            return true;
+        }
+        if (key == Qt::Key_P) {
+            printDocument();
+            return true;
+        }
+    } else if (mods == Qt::AltModifier) {
+        if (key == Qt::Key_Left) {
+            navigateBack();
+            return true;
+        }
+        if (key == Qt::Key_Right) {
+            navigateForward();
+            return true;
+        }
+    } else if (mods == Qt::NoModifier) {
+        if (key == Qt::Key_Escape) {
+            handleEscape();
+            return true;
+        }
+        if (key == Qt::Key_F5) {
+            reloadCurrentFile();
+            return true;
+        }
+        // When Double Commander's Lister window still holds focus after F3 open,
+        // forward navigation keys straight to the document viewer.
+        if (fromOuterWindow && !m_findEdit->hasFocus() && !m_tocTree->hasFocus()) {
+            switch (key) {
+            case Qt::Key_PageDown:
+            case Qt::Key_PageUp:
+            case Qt::Key_Home:
+            case Qt::Key_End:
+            case Qt::Key_Up:
+            case Qt::Key_Down:
+            case Qt::Key_Space:
+                m_browser->setFocus(Qt::OtherFocusReason);
+                QCoreApplication::sendEvent(m_browser, ke);
+                return true;
+            default:
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+void MdViewerWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    QTimer::singleShot(0, this, [this]() {
+        attachStandaloneWindowFilter();
+        if (isStandaloneViewerWindow() && !m_findBar->isVisible())
+            m_browser->setFocus(Qt::OtherFocusReason);
+    });
+    // Second pass after Lazarus/Wayland window activation settles
+    QTimer::singleShot(60, this, [this]() {
+        attachStandaloneWindowFilter();
+        if (isStandaloneViewerWindow() && !m_findBar->isVisible() && !m_tocTree->hasFocus())
+            m_browser->setFocus(Qt::OtherFocusReason);
+    });
+}
+
 // ------------------------------------------------------------------- events
 bool MdViewerWidget::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == parentWidget() && event->type() == QEvent::Resize) {
         setGeometry(parentWidget()->rect());
-    } else if (watched == m_findEdit && event->type() == QEvent::KeyPress) {
+    } else if (watched == m_watchedTopWindow && event->type() == QEvent::WindowActivate) {
+        if (isStandaloneViewerWindow() && !m_findBar->isVisible() && !m_tocTree->hasFocus())
+            m_browser->setFocus(Qt::OtherFocusReason);
+    } else if (event->type() == QEvent::ShortcutOverride) {
         auto *ke = static_cast<QKeyEvent *>(event);
-        if (ke->key() == Qt::Key_Escape) {
-            closeFindBar();
+        const Qt::KeyboardModifiers mods = ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+        const int key = ke->key();
+        const bool wantOverride =
+            (mods == Qt::ControlModifier &&
+             (key == Qt::Key_F || key == Qt::Key_T || key == Qt::Key_U || key == Qt::Key_P ||
+              key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_Minus || key == Qt::Key_0)) ||
+            (mods == Qt::NoModifier && (key == Qt::Key_Escape || key == Qt::Key_F5));
+        if (wantOverride) {
+            ke->accept();
             return true;
+        }
+    } else if (event->type() == QEvent::KeyPress) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (watched == m_findEdit) {
+            if (ke->key() == Qt::Key_Escape) {
+                closeFindBar();
+                return true;
+            }
+            if ((ke->modifiers() & Qt::ControlModifier) && ke->key() == Qt::Key_F) {
+                openFindBar();
+                return true;
+            }
+        } else {
+            const bool outer = (watched == m_watchedTopWindow || watched == parentWidget());
+            if (handleViewerKeyEvent(ke, outer))
+                return true;
         }
     }
     return QWidget::eventFilter(watched, event);

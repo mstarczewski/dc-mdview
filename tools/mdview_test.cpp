@@ -7,11 +7,15 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMainWindow>
 #include <QPixmap>
+#include <QScrollBar>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QTextBrowser>
 #include <QTimer>
+#include <QWheelEvent>
 
 #include <cstdio>
 #include <cstring>
@@ -165,16 +169,78 @@ int main(int argc, char *argv[])
     }
 
     if (testEsc) {
-        QTimer::singleShot(50, [&]() {
-            QWidget *target = QApplication::focusWidget();
-            if (!target)
-                target = &win;
-            QKeyEvent ev(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-            QApplication::sendEvent(target, &ev);
+        QTimer::singleShot(100, [&]() {
+            auto *tb = win.findChild<QTextBrowser *>();
+            auto *sb = tb ? tb->verticalScrollBar() : nullptr;
+            if (!tb || !sb) {
+                std::fprintf(stderr, "FAIL: missing QTextBrowser/QScrollBar\n");
+                app.exit(1);
+                return;
+            }
+
+            // 1. PageDown immediately after open (even if sent to top-level window!)
+            QKeyEvent pgdn(QEvent::KeyPress, Qt::Key_PageDown, Qt::NoModifier);
+            QApplication::sendEvent(&win, &pgdn);
+            QApplication::processEvents();
+            const int afterPgDn = sb->value();
+            std::printf("PageDown test: scrollY=%d (%s)\n", afterPgDn, afterPgDn > 0 ? "PASS" : "FAIL");
+            if (afterPgDn <= 0) {
+                app.exit(1);
+                return;
+            }
+
+            // 2. PageUp back to top
+            QKeyEvent pgup(QEvent::KeyPress, Qt::Key_PageUp, Qt::NoModifier);
+            QApplication::sendEvent(&win, &pgup);
+            QApplication::processEvents();
+            std::printf("PageUp test: scrollY=%d (%s)\n", sb->value(), sb->value() == 0 ? "PASS" : "FAIL");
+            if (sb->value() != 0) {
+                app.exit(1);
+                return;
+            }
+
+            // 3. Mouse wheel on far-left dark margin (x=10)
+            const QPointF marginPos(10.0, 200.0);
+            QWheelEvent wheel(marginPos, tb->viewport()->mapToGlobal(marginPos), QPoint(0, 0), QPoint(0, -120),
+                              Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+            QApplication::sendEvent(tb->viewport(), &wheel);
+            QApplication::processEvents();
+            std::printf("Margin wheel scroll test: scrollY=%d (%s)\n", sb->value(), sb->value() > 0 ? "PASS" : "FAIL");
+            if (sb->value() <= 0) {
+                app.exit(1);
+                return;
+            }
+
+            // 4. Ctrl+F opens find bar even when sent to top-level window
+            QKeyEvent ctrlF(QEvent::KeyPress, Qt::Key_F, Qt::ControlModifier);
+            QApplication::sendEvent(&win, &ctrlF);
+            QApplication::processEvents();
+            auto *findEdit = win.findChild<QLineEdit *>();
+            const bool findOpen = findEdit && findEdit->isVisible();
+            std::printf("Ctrl+F find bar test: %s\n", findOpen ? "PASS" : "FAIL");
+            if (!findOpen) {
+                app.exit(1);
+                return;
+            }
+
+            // 5. First Esc closes find bar (window stays open)
+            QKeyEvent esc1(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QApplication::sendEvent(findEdit, &esc1);
+            QApplication::processEvents();
+            if (findEdit->isVisible() || !win.isVisible()) {
+                std::fprintf(stderr, "FAIL: First Esc should close find bar only\n");
+                app.exit(1);
+                return;
+            }
+            std::printf("Esc closes find bar test: PASS\n");
+
+            // 6. Second Esc closes standalone viewer window
+            QKeyEvent esc2(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QApplication::sendEvent(&win, &esc2);
         });
-        QTimer::singleShot(500, [&]() {
+        QTimer::singleShot(800, [&]() {
             if (win.isVisible()) {
-                std::fprintf(stderr, "FAIL: Esc did not close viewer window!\n");
+                std::fprintf(stderr, "FAIL: Second Esc did not close viewer window!\n");
                 app.exit(1);
             }
         });
