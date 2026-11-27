@@ -19,6 +19,8 @@ add_library(mdview MODULE
     src/CodeHighlighter.cpp
     src/MarkdownRenderer.h
     src/MarkdownRenderer.cpp
+    src/MathRenderer.h
+    src/MathRenderer.cpp
     src/MdTextBrowser.h
     src/MdTextBrowser.cpp
     src/MdViewerWidget.h

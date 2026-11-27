@@ -1,6 +1,7 @@
 #include "MarkdownRenderer.h"
 
 #include "CodeHighlighter.h"
+#include "MathRenderer.h"
 
 #include <md4c.h>
 
@@ -153,6 +154,10 @@ public:
     bool codeFenced = false;
     QString codeLang;
     QString codeText;
+
+    bool inMath = false;
+    bool mathDisplay = false;
+    QString mathText;
 
     int imgDepth = 0;
     QStringList imgSrc;
@@ -510,8 +515,11 @@ public:
             break;
         }
         case MD_SPAN_CODE:
-            out() += QStringLiteral("<code style=\"background-color:") + p.inlineCodeBg +
-                     QStringLiteral(";\">&#x2009;");
+            if (headingLevel > 0)
+                out() += QStringLiteral("<code style=\"background-color:") + p.inlineCodeBg + QStringLiteral(";\">");
+            else
+                out() += QStringLiteral("<code style=\"background-color:") + p.inlineCodeBg +
+                         QStringLiteral(";\">&#x2009;");
             break;
         case MD_SPAN_INS:
         case MD_SPAN_U:
@@ -521,12 +529,10 @@ public:
             out() += QStringLiteral("<s>");
             break;
         case MD_SPAN_LATEXMATH:
-            out() += QStringLiteral("<span style=\"font-family:'") + o.monoFamily +
-                     QStringLiteral("'; font-style:italic; color:") + p.important + QStringLiteral(";\">");
-            break;
         case MD_SPAN_LATEXMATH_DISPLAY:
-            out() += QStringLiteral("<br><span style=\"font-family:'") + o.monoFamily +
-                     QStringLiteral("'; font-style:italic; color:") + p.important + QStringLiteral(";\">");
+            inMath = true;
+            mathDisplay = (type == MD_SPAN_LATEXMATH_DISPLAY);
+            mathText.clear();
             break;
         case MD_SPAN_WIKILINK: {
             auto *d = static_cast<MD_SPAN_WIKILINK_DETAIL *>(detail);
@@ -536,8 +542,8 @@ public:
             break;
         }
         case MD_SPAN_SPOILER:
-            out() += QStringLiteral("<span style=\"background-color:") + p.fg + QStringLiteral("; color:") + p.fg +
-                     QStringLiteral(";\">");
+            out() += QStringLiteral("<span style=\"background-color:") + p.border + QStringLiteral("; color:") +
+                     p.border + QStringLiteral(";\">");
             break;
         case MD_SPAN_SUPERSCRIPT:
             out() += QStringLiteral("<sup>");
@@ -590,7 +596,7 @@ public:
             break;
         }
         case MD_SPAN_CODE:
-            out() += QStringLiteral("&#x2009;</code>");
+            out() += (headingLevel > 0) ? QStringLiteral("</code>") : QStringLiteral("&#x2009;</code>");
             break;
         case MD_SPAN_INS:
         case MD_SPAN_U:
@@ -600,12 +606,13 @@ public:
             out() += QStringLiteral("</s>");
             break;
         case MD_SPAN_LATEXMATH:
+        case MD_SPAN_LATEXMATH_DISPLAY:
+            inMath = false;
+            out() += MathRenderer::toHtml(mathText, mathDisplay, o);
+            break;
         case MD_SPAN_SPOILER:
         case MD_SPAN_MARK:
             out() += QStringLiteral("</span>");
-            break;
-        case MD_SPAN_LATEXMATH_DISPLAY:
-            out() += QStringLiteral("</span><br>");
             break;
         case MD_SPAN_SUPERSCRIPT:
             out() += QStringLiteral("</sup>");
@@ -636,6 +643,15 @@ public:
                 codeText += QChar(0xFFFD);
             else
                 codeText += QString::fromUtf8(text, qsizetype(size));
+            return;
+        }
+        if (inMath) {
+            if (type == MD_TEXT_BR || type == MD_TEXT_SOFTBR)
+                mathText += u' ';
+            else if (type == MD_TEXT_NULLCHAR)
+                mathText += QChar(0xFFFD);
+            else
+                mathText += QString::fromUtf8(text, qsizetype(size));
             return;
         }
         switch (type) {
@@ -730,26 +746,33 @@ QString MarkdownRenderer::styleSheet(const RenderOptions &o)
 {
     const MdPalette &p = o.pal;
     QString css;
-    css += QStringLiteral("body { color:%1; font-family:'%2'; font-size:%3; }\n")
-               .arg(p.fg, o.bodyFamily, pt(o, 1.0));
+    css += QStringLiteral("body { color:%1; background-color:%2; font-family:'%3'; font-size:%4; }\n")
+               .arg(p.fg, p.bg, o.bodyFamily, pt(o, 1.0));
+    css += QStringLiteral("p, li, td, th, div { color:%1; }\n").arg(p.fg);
     css += QStringLiteral("p { margin-top:0px; margin-bottom:10px; line-height:145%; }\n");
     css += QStringLiteral("li { margin-bottom:3px; line-height:140%; }\n");
     css += QStringLiteral("ul, ol { margin-top:0px; margin-bottom:10px; }\n");
     css += QStringLiteral("a { color:%1; text-decoration:none; }\n").arg(p.link);
-    css += QStringLiteral("h1 { font-size:%1; font-weight:600; margin-top:20px; margin-bottom:4px; }\n").arg(pt(o, 2.0));
-    css += QStringLiteral("h2 { font-size:%1; font-weight:600; margin-top:20px; margin-bottom:4px; }\n").arg(pt(o, 1.5));
-    css += QStringLiteral("h3 { font-size:%1; font-weight:600; margin-top:18px; margin-bottom:8px; }\n").arg(pt(o, 1.25));
-    css += QStringLiteral("h4 { font-size:%1; font-weight:600; margin-top:16px; margin-bottom:8px; }\n").arg(pt(o, 1.0));
-    css += QStringLiteral("h5 { font-size:%1; font-weight:600; margin-top:14px; margin-bottom:8px; }\n").arg(pt(o, 0.9));
-    css += QStringLiteral("h6 { font-size:%1; font-weight:600; margin-top:14px; margin-bottom:8px; color:%2; }\n")
-               .arg(pt(o, 0.85), p.muted);
-    css += QStringLiteral("pre, code, tt, kbd, samp { font-family:'%1'; font-size:%2; }\n")
-               .arg(o.monoFamily, pt(o, 0.9));
+    css += QStringLiteral("h1 { color:%1; font-size:%2; font-weight:600; margin-top:20px; margin-bottom:4px; }\n")
+               .arg(p.fg, pt(o, 2.0));
+    css += QStringLiteral("h2 { color:%1; font-size:%2; font-weight:600; margin-top:20px; margin-bottom:4px; }\n")
+               .arg(p.fg, pt(o, 1.5));
+    css += QStringLiteral("h3 { color:%1; font-size:%2; font-weight:600; margin-top:18px; margin-bottom:8px; }\n")
+               .arg(p.fg, pt(o, 1.25));
+    css += QStringLiteral("h4 { color:%1; font-size:%2; font-weight:600; margin-top:16px; margin-bottom:8px; }\n")
+               .arg(p.fg, pt(o, 1.0));
+    css += QStringLiteral("h5 { color:%1; font-size:%2; font-weight:600; margin-top:14px; margin-bottom:8px; }\n")
+               .arg(p.fg, pt(o, 0.9));
+    css += QStringLiteral("h6 { color:%1; font-size:%2; font-weight:600; margin-top:14px; margin-bottom:8px; }\n")
+               .arg(p.muted, pt(o, 0.85));
+    css += QStringLiteral("pre, code, tt, kbd, samp { font-family:'%1'; font-size:%2; color:%3; }\n")
+               .arg(o.monoFamily, pt(o, 0.9), p.fg);
+    css += QStringLiteral("h1 code { font-size:%1; }\n").arg(pt(o, 1.65));
+    css += QStringLiteral("h2 code { font-size:%1; }\n").arg(pt(o, 1.25));
+    css += QStringLiteral("h3 code { font-size:%1; }\n").arg(pt(o, 1.08));
     css += QStringLiteral("pre { margin:0px; line-height:135%; }\n");
     css += QStringLiteral("th { font-weight:600; }\n");
-    css += QStringLiteral("hr { margin-top:12px; margin-bottom:16px; }\n");
-    css += QStringLiteral("hr.h { margin-top:0px; margin-bottom:12px; }\n");
-    css += QStringLiteral("kbd { background-color:%1; }\n").arg(p.inlineCodeBg);
+    css += QStringLiteral("kbd { background-color:%1; color:%2; font-weight:600; }\n").arg(p.inlineCodeBg, p.fg);
     return css;
 }
 
@@ -767,7 +790,7 @@ RenderResult MarkdownRenderer::render(const QByteArray &utf8, const RenderOption
     MD_PARSER parser{};
     parser.abi_version = 0;
     parser.flags = MD_DIALECT_GITHUB | MD_FLAG_LATEXMATHSPANS | MD_FLAG_WIKILINKS | MD_FLAG_HIGHLIGHT |
-                   MD_FLAG_SUPERSCRIPTS | MD_FLAG_SPOILERS | MD_FLAG_INSERT;
+                   MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS | MD_FLAG_SPOILERS | MD_FLAG_INSERT;
     parser.enter_block = cbEnterBlock;
     parser.leave_block = cbLeaveBlock;
     parser.enter_span = cbEnterSpan;

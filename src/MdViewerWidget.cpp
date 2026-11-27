@@ -4,6 +4,7 @@
 #include "Settings.h"
 #include "wlxplugin.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QClipboard>
 #include <QDesktopServices>
@@ -393,6 +394,14 @@ void MdViewerWidget::applyThemeChrome()
     const MdPalette pal = isDarkActive() ? MdPalette::darkPalette() : MdPalette::lightPalette();
     m_browser->setPaletteColors(pal);
 
+    QPalette qp = palette();
+    qp.setColor(QPalette::Window, QColor(pal.bg));
+    qp.setColor(QPalette::Base, QColor(pal.codeBg));
+    qp.setColor(QPalette::WindowText, QColor(pal.fg));
+    qp.setColor(QPalette::Text, QColor(pal.fg));
+    setPalette(qp);
+    m_tocTree->setPalette(qp);
+
     const QString hoverBg = pal.dark ? QStringLiteral("#262c36") : QStringLiteral("#eaeef2");
     const QString checkedBg = pal.dark ? QStringLiteral("#1f3a5f") : QStringLiteral("#ddf4ff");
 
@@ -489,7 +498,7 @@ bool MdViewerWidget::openPathInternal(const QString &path, const QString &anchor
     m_filePath = canonical;
     m_rawUtf8 = decodeFileToUtf8(raw);
     m_browser->clearImageCaches();
-    m_browser->setBaseDir(QFileInfo(canonical).absolutePath());
+    m_browser->setBaseDir(QFileInfo(canonical).absolutePath(), QFileInfo(canonical).canonicalPath());
     watchCurrentFile();
 
     rerender(false);
@@ -558,25 +567,26 @@ void MdViewerWidget::updateActiveTocItem()
 {
     if (!m_tocTree->isVisible() || m_tocItems.isEmpty())
         return;
-    const QTextCursor topCursor = m_browser->cursorForPosition(QPoint(10, 12));
-    const int topPos = topCursor.position();
 
-    // Walk blocks to find the last named anchor at or before topPos
-    QString activeAnchor;
     QTextDocument *doc = m_browser->document();
+    QAbstractTextDocumentLayout *layout = doc ? doc->documentLayout() : nullptr;
+    if (!layout)
+        return;
+
+    const qreal scrollY = m_browser->verticalScrollBar()->value() + 28.0;
+    QString activeAnchor;
     for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
-        if (b.position() > topPos + 60)
-            break;
         for (auto it = b.begin(); !it.atEnd(); ++it) {
-            const QTextCharFormat cf = it.fragment().charFormat();
-            const QStringList names = cf.anchorNames();
-            if (!names.isEmpty()) {
-                for (const QString &n : names) {
-                    if (!n.startsWith(QLatin1String("fn"))) {
-                        activeAnchor = n;
-                        break;
-                    }
-                }
+            const QStringList names = it.fragment().charFormat().anchorNames();
+            if (names.isEmpty())
+                continue;
+            for (const QString &n : names) {
+                if (n.startsWith(QLatin1String("fn")))
+                    continue;
+                const qreal y = layout->blockBoundingRect(b).top();
+                if (y <= scrollY || activeAnchor.isEmpty())
+                    activeAnchor = n;
+                break;
             }
         }
     }
@@ -585,7 +595,10 @@ void MdViewerWidget::updateActiveTocItem()
 
     for (QTreeWidgetItem *item : m_tocItems) {
         if (item->data(0, Qt::UserRole).toString() == activeAnchor) {
-            m_tocTree->setCurrentItem(item);
+            if (m_tocTree->currentItem() != item) {
+                m_tocTree->setCurrentItem(item);
+                m_tocTree->scrollToItem(item);
+            }
             break;
         }
     }
@@ -675,7 +688,34 @@ void MdViewerWidget::handleLink(const QUrl &url)
 
     // 1. In-document anchor link (#section)
     if (raw.startsWith(u'#')) {
-        const QString anchor = raw.mid(1);
+        QString anchor = QUrl::fromPercentEncoding(raw.mid(1).toUtf8());
+        auto foldDiacritics = [](const QString &in) {
+            QString out;
+            const QString decomposed = in.toLower().normalized(QString::NormalizationForm_KD);
+            for (const QChar c : decomposed) {
+                if (c == u'\u0142')
+                    out += u'l';
+                else if (c.category() != QChar::Mark_NonSpacing)
+                    out += c;
+            }
+            return out;
+        };
+        bool exactMatch = false;
+        for (const TocEntry &e : m_toc) {
+            if (e.anchor == anchor) {
+                exactMatch = true;
+                break;
+            }
+        }
+        if (!exactMatch) {
+            const QString folded = foldDiacritics(anchor);
+            for (const TocEntry &e : m_toc) {
+                if (foldDiacritics(e.anchor) == folded) {
+                    anchor = e.anchor;
+                    break;
+                }
+            }
+        }
         if (m_historyIndex >= 0) {
             m_history[m_historyIndex].scrollY = m_browser->verticalScrollBar()->value();
             while (m_history.size() > m_historyIndex + 1)

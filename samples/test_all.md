@@ -29,7 +29,7 @@ Sprawdź przy okazji skróty: <kbd>Ctrl</kbd>+<kbd>T</kbd> (spis treści), <kbd>
 - ~~Przekreślenie (`~~strike~~`)~~, ==wyróżnienie zakreślaczem (`==mark==`)==, ++tekst wstawiony/podkreślony (`++ins++`)++
 - Kod inline: `std::vector<int> v{1, 2, 3};` oraz znaki specjalne w kodzie: `<div class="x"> & "test"`
 - Indeks górny: $E = mc^2$ oraz składnia md4c: `2^10^` → 2^10^ = 1024, `x^n+1^` → x^n+1^
-- Indeks dolny (HTML): H<sub>2</sub>O, CO<sub>2</sub>, log<sub>2</sub>(n)
+- Indeks dolny: składnia md4c `H~2~O` → H~2~O, `CO~2~` → CO~2~, oraz HTML `log<sub>2</sub>(n)` → log<sub>2</sub>(n)
 - Spoiler (zaznacz myszą, aby podejrzeć): ||Tajna odpowiedź to 42||
 - Skróty klawiszowe HTML: <kbd>F3</kbd>, <kbd>Ctrl</kbd>+<kbd>Q</kbd>, <kbd>Alt</kbd>+<kbd>←</kbd>
 - Polskie znaki i encje: *Zażółć gęślą jaźń — ZAŻÓŁĆ GĘŚLĄ JAŹŃ* &copy; 2026 &mdash; &ndash; &hellip; &euro; &hearts; 🚀 ✅ ⚡
@@ -115,7 +115,7 @@ $$
 $$
 
 > [!NOTE]
-> `QTextBrowser` nie uruchamia JavaScriptu (KaTeX/MathJax), więc wzory `$...$` i `$$...$$` są stylizowane natywnie kursywą w czcionce stałoszerokościowej z akcentem kolorystycznym. Jeśli potrzebujesz graficznego składu wzorów (ułamki piętrowe, całki), można w kolejnym kroku dorzucić opcjonalne renderowanie wzorów do SVG/PNG!
+> Wzory `$...$` i `$$...$$` są renderowane natywnie w C++ bez JavaScriptu (ułamki, pierwiastki, całki, sumy, greckie litery, indeksy górne i dolne).
 
 ---
 
