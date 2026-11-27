@@ -6,4 +6,5 @@ CMakeUserPresets.json
 *.so
 *.wlx
 *.png
+!samples/*.png
 *~

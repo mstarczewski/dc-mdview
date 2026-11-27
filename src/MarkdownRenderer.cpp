@@ -119,6 +119,7 @@ QString plainFromHtml(const QString &html)
     s.replace(QLatin1String("&gt;"), QLatin1String(">"));
     s.replace(QLatin1String("&quot;"), QLatin1String("\""));
     s.replace(QLatin1String("&#39;"), QLatin1String("'"));
+    s.replace(QLatin1String("&#x2009;"), QString());
     s.replace(QLatin1String("&nbsp;"), QLatin1String(" "));
     s.replace(QLatin1String("&amp;"), QLatin1String("&"));
     return s.simplified();
