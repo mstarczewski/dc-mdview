@@ -5,7 +5,7 @@
 [![Downloads](https://img.shields.io/github/downloads/mstarczewski/dc-mdview/total?label=Downloads)](https://github.com/mstarczewski/dc-mdview/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![Linux](https://img.shields.io/badge/Linux-Qt6%20%7C%20Wayland%20%26%20X11-success?logo=linux&logoColor=white)](#installation)
+[![Linux](https://img.shields.io/badge/Linux-Qt6%20%7C%20Wayland%20%26%20X11-success?logo=linux&logoColor=white)](#installation-in-double-commander)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#building-from-source)
 [![Qt 6](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#requirements)
 [![KDE Frameworks 6](https://img.shields.io/badge/KF6-SyntaxHighlighting-1D99F3?logo=kde&logoColor=white)](#requirements)
@@ -37,7 +37,7 @@ Fast, native **WLX (Lister)** Markdown preview plugin for **Double Commander (Qt
   - YAML front matter highlighting, `==highlight==`, `~~strikethrough~~`, `++insert++`, `^superscript^`, `~subscript~`, `||spoiler||`, `<kbd>`
 - **Syntax highlighting for 300+ languages:** Powered by system **KDE Frameworks 6 (`KSyntaxHighlighting`)** with GitHub Light / GitHub Dark themes.
 - **Native LaTeX math renderer (pure C++, zero JS):** Inline `$...$` and centered display `$$...$$` formulas with superscripts/subscripts, fractions, square roots, integrals, sums, and Greek symbols.
-- **Images & graphics:** Local PNG/JPG/WebP/GIF, crisp HiDPI **SVG** (`Qt6::Svg`), automatic downscaling to reading column width, inline `data:` URIs, and toggleable asynchronous `http(s)://` remote image loading.
+- **Images & graphics:** Local PNG/JPG/GIF (plus WebP when the optional Qt image-format plugins are installed), crisp HiDPI **SVG** (`Qt6::Svg`), automatic downscaling to reading column width, inline `data:` URIs, and toggleable asynchronous `http(s)://` remote image loading.
 - **Rich viewer UX:**
   - Collapsible **Table of Contents (TOC)** sidebar with active-section tracking
   - Live **Find bar** (`Ctrl+F`) with match highlighting & count, plus Double Commander's `F7` (`ListSearchText`)
@@ -68,23 +68,31 @@ Fast, native **WLX (Lister)** Markdown preview plugin for **Double Commander (Qt
 
 ## Requirements
 
-This plugin targets **Double Commander built with Qt6** (`x86_64-Linux-qt6`) on Linux.
+This plugin targets **Double Commander built with Qt6** (`x86_64-Linux-qt6`) on Linux. **CachyOS / Arch Linux is the primary platform**: it is what the plugin is developed on, what CI gates on, and what the prebuilt release binary is made for. Other distributions are supported on a best-effort basis by building from source.
 
-### Arch Linux / CachyOS / EndeavourOS / Manjaro
+### CachyOS / Arch Linux / EndeavourOS / Manjaro
 ```bash
-sudo pacman -S cmake ninja qt6-base qt6-svg md4c syntax-highlighting
+sudo pacman -S --needed base-devel cmake ninja qt6-base qt6-svg md4c syntax-highlighting
 ```
+Optional: `qt6-imageformats` for WebP images.
 
-### Fedora
+### Fedora (43+)
 ```bash
 sudo dnf install cmake ninja-build gcc-c++ qt6-qtbase-devel qt6-qtsvg-devel md4c-devel kf6-syntax-highlighting-devel
 ```
+Optional: `qt6-qtimageformats` for WebP images.
 
-### Debian / Ubuntu (24.04+)
+### Debian 13 / Ubuntu 26.04+
 ```bash
 sudo apt install cmake ninja-build g++ qt6-base-dev qt6-svg-dev libmd4c-dev libkf6syntaxhighlighting-dev
 ```
-*(Note: GitHub alerts, footnotes, `==highlight==`, and `^sup^`/`~sub~` require `md4c >= 0.6.0`; on older `md4c 0.5.x`, core GFM builds and works automatically.)*
+Optional: `qt6-image-formats-plugins` for WebP images. Debian 12 and Ubuntu 24.04 are too old: they ship `md4c 0.4.8` and no KDE Frameworks 6.
+
+### md4c version
+
+- **`md4c >= 0.5.0` is required** — CMake stops with an explanatory error on anything older.
+- GitHub alerts, footnotes, `==highlight==`, `^sup^`/`~sub~`, `++insert++` and `||spoiler||` need **`md4c >= 0.6.0`** (shipped by CachyOS and Arch Linux). With `md4c 0.5.x` the plugin builds without them and shows that syntax as plain text.
+- md4c 0.6 changed its ABI without renaming `libmd4c.so.0`, so **rebuild the plugin after a system upgrade moves md4c between 0.5 and 0.6**. Until then the plugin detects the mismatch and shows the Markdown source with a notice instead of a garbled document.
 
 ---
 
@@ -109,10 +117,13 @@ cmake --install build
 ## Installation in Double Commander
 
 1. Open **Configuration → Options → Plugins → Plugins WLX (Lister)**.
-2. Click **Add** and select `mdview.wlx` (from a [GitHub Release](https://github.com/mstarczewski/dc-mdview/releases), `build/mdview.wlx`, or `~/.local/lib/doublecmd/wlx/mdview.wlx`).
+2. Click **Add** and select `mdview.wlx` — your own `build/mdview.wlx` or `~/.local/lib/doublecmd/wlx/mdview.wlx`, or the prebuilt one from a [GitHub Release](https://github.com/mstarczewski/dc-mdview/releases) (see the note below).
 3. Click **OK** — Double Commander automatically imports the detect string for `.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, `.mdwn`, `.mdtxt`, `.rmd`, `.qmd`.
-4. If you previously mapped an external `View` command for `.md` in **Configuration → File Associations** (e.g., `glow`), remove that `View` action so `F3` uses the internal Lister.
-5. Restart Double Commander if updating an already-loaded plugin.
+4. If other WLX plugins on the list also claim Markdown or all files, move `mdview.wlx` above them.
+5. If you previously mapped an external `View` command for `.md` in **Configuration → File Associations** (e.g., `glow`), remove that `View` action so `F3` uses the internal Lister.
+6. Restart Double Commander if updating an already-loaded plugin.
+
+> **Prebuilt binary:** `dc-mdview-archlinux-x86_64-qt6.tar.gz` is built on Arch Linux for **CachyOS / Arch Linux** and needs a fully updated system — it requires at least the Qt 6 and md4c versions listed in the bundled `BUILD-INFO.txt`. On any other distribution, build from source.
 
 ---
 
@@ -124,6 +135,8 @@ You can preview any Markdown file or run the automated WLX/UX test suite without
 ./build/mdview_test samples/test_all.md
 QT_QPA_PLATFORM=offscreen ./build/mdview_test samples/test_all.md --test-esc
 ```
+
+`--expect-text <str>` and `--reject-text <str>` (repeatable) make the run fail unless the rendered document does / does not contain the given text.
 
 ---
 

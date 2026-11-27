@@ -737,6 +737,116 @@ int cbText(MD_TEXTTYPE t, const MD_CHAR *s, MD_SIZE n, void *u)
     return 0;
 }
 
+// md4c does not keep its enum numbering stable across releases that share the
+// libmd4c.so.0 SONAME: 0.6 inserted MD_SPAN_INS before MD_SPAN_DEL. A plugin
+// built against one header and run with the other library would mix up span
+// types and dereference a null detail pointer. Parse a tiny probe document
+// once and check that the loaded library reports the IDs this build expects.
+struct AbiProbe {
+    QList<int> blocks;
+    QList<int> spans;
+};
+
+bool md4cAbiMatches()
+{
+    static const bool ok = [] {
+        static const char doc[] =
+            "# h\n\n> q\n\n- u\n\n1. o\n\n---\n\n    c\n\n<div>\n</div>\n\n|a|b|\n|-|-|\n|c|d|\n\n"
+            "*e* **s** [a](u) ![i](u) `c` ~~d~~ $m$ $$M$$ [[w]]"
+#ifdef MD_FLAG_INSERT
+            " ++n++"
+#endif
+#ifdef MD_FLAG_SPOILERS
+            " ||s||"
+#endif
+#ifdef MD_FLAG_SUPERSCRIPTS
+            " ^p^"
+#endif
+#ifdef MD_FLAG_HIGHLIGHT
+            " ==k=="
+#endif
+            "\n"
+#ifdef MD_FLAG_ADMONITIONS
+            "\n> [!NOTE]\n> x\n"
+#endif
+            ;
+
+        QList<int> blocks = {MD_BLOCK_DOC,   MD_BLOCK_H,     MD_BLOCK_QUOTE, MD_BLOCK_P,    MD_BLOCK_UL,   MD_BLOCK_LI,
+                             MD_BLOCK_OL,    MD_BLOCK_LI,    MD_BLOCK_HR,    MD_BLOCK_CODE, MD_BLOCK_HTML, MD_BLOCK_TABLE,
+                             MD_BLOCK_THEAD, MD_BLOCK_TR,    MD_BLOCK_TH,    MD_BLOCK_TH,   MD_BLOCK_TBODY, MD_BLOCK_TR,
+                             MD_BLOCK_TD,    MD_BLOCK_TD,    MD_BLOCK_P};
+        QList<int> spans = {MD_SPAN_EM,  MD_SPAN_STRONG,    MD_SPAN_A,                 MD_SPAN_IMG,     MD_SPAN_CODE,
+                            MD_SPAN_DEL, MD_SPAN_LATEXMATH, MD_SPAN_LATEXMATH_DISPLAY, MD_SPAN_WIKILINK};
+
+        MD_PARSER parser{};
+        parser.abi_version = 0;
+        parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_LATEXMATHSPANS | MD_FLAG_WIKILINKS;
+#ifdef MD_FLAG_INSERT
+        parser.flags |= MD_FLAG_INSERT;
+        spans.append(MD_SPAN_INS);
+#endif
+#ifdef MD_FLAG_SPOILERS
+        parser.flags |= MD_FLAG_SPOILERS;
+        spans.append(MD_SPAN_SPOILER);
+#endif
+#ifdef MD_FLAG_SUPERSCRIPTS
+        parser.flags |= MD_FLAG_SUPERSCRIPTS;
+        spans.append(MD_SPAN_SUPERSCRIPT);
+#endif
+#ifdef MD_FLAG_HIGHLIGHT
+        parser.flags |= MD_FLAG_HIGHLIGHT;
+        spans.append(MD_SPAN_MARK);
+#endif
+#ifdef MD_FLAG_ADMONITIONS
+        parser.flags |= MD_FLAG_ADMONITIONS;
+        blocks.append(MD_BLOCK_ADMONITION);
+        blocks.append(MD_BLOCK_P);
+#endif
+        parser.enter_block = [](MD_BLOCKTYPE t, void *, void *u) -> int {
+            static_cast<AbiProbe *>(u)->blocks.append(int(t));
+            return 0;
+        };
+        parser.leave_block = [](MD_BLOCKTYPE, void *, void *) -> int { return 0; };
+        parser.enter_span = [](MD_SPANTYPE t, void *, void *u) -> int {
+            static_cast<AbiProbe *>(u)->spans.append(int(t));
+            return 0;
+        };
+        parser.leave_span = [](MD_SPANTYPE, void *, void *) -> int { return 0; };
+        parser.text = [](MD_TEXTTYPE, const MD_CHAR *, MD_SIZE, void *) -> int { return 0; };
+
+        AbiProbe probe;
+        if (md_parse(doc, MD_SIZE(sizeof(doc) - 1), &parser, &probe) != 0)
+            return false;
+        const bool match = (probe.blocks == blocks && probe.spans == spans);
+        if (!match)
+            qWarning("dc-mdview: the loaded libmd4c does not match the md4c headers this plugin was built with; "
+                     "rebuild the plugin against the installed md4c.");
+        return match;
+    }();
+    return ok;
+}
+
+// True if the text between the `---` fences plausibly is a YAML mapping: it
+// starts right after the opening fence and its first significant line is an
+// unindented `key:`. Keeps a document that merely opens with a thematic break
+// from being swallowed as front matter.
+bool looksLikeYamlMapping(const QByteArray &yaml)
+{
+    const QList<QByteArray> lines = yaml.split('\n');
+    if (lines.first().trimmed().isEmpty())
+        return false;
+    for (const QByteArray &raw : lines) {
+        const QByteArray line = raw.trimmed();
+        if (line.isEmpty() || line.startsWith('#'))
+            continue;
+        if (raw.startsWith(' ') || raw.startsWith('\t'))
+            return false;
+        const qsizetype colon = line.indexOf(':');
+        return colon > 0 && (colon + 1 == line.size() || line.at(colon + 1) == ' ' || line.at(colon + 1) == '\t');
+    }
+    return false;
+}
+
 // Returns the byte offset where the Markdown body starts after YAML front
 // matter, or 0 if there is none. `yaml` receives the front matter text.
 qsizetype splitFrontMatter(const QByteArray &d, QByteArray &yaml)
@@ -753,7 +863,10 @@ qsizetype splitFrontMatter(const QByteArray &d, QByteArray &yaml)
         if (line.endsWith('\r'))
             line.chop(1);
         if (line == "---" || line == "...") {
-            yaml = d.mid(bodyStart, pos - bodyStart);
+            const QByteArray block = d.mid(bodyStart, pos - bodyStart);
+            if (!looksLikeYamlMapping(block))
+                return 0; // e.g. a document that opens with a thematic break
+            yaml = block;
             return qMin(eol + 1, d.size());
         }
         pos = eol + 1;
@@ -815,6 +928,23 @@ QString MarkdownRenderer::styleSheet(const RenderOptions &o)
 RenderResult MarkdownRenderer::render(const QByteArray &utf8, const RenderOptions &opt)
 {
     Renderer r(opt);
+
+    if (!md4cAbiMatches()) {
+        // Interpreting callbacks from a mismatched libmd4c would garble the
+        // document or crash the host, so show the source with an explanation.
+        RenderResult res = renderSource(utf8, opt);
+        const QString notice =
+            r.sideBox(opt.pal.caution,
+                      QStringLiteral("<p style=\"color:") + opt.pal.caution +
+                          QStringLiteral("; font-weight:600; margin-bottom:6px;\">Incompatible md4c library</p>"
+                                         "<p>dc-mdview was built against md4c headers that do not match the "
+                                         "libmd4c loaded at run time (md4c changed its ABI without renaming the "
+                                         "library). Rebuild the plugin against the installed md4c. The Markdown "
+                                         "source is shown instead.</p>"));
+        const QLatin1String bodyTag("<body>");
+        res.html.insert(res.html.indexOf(bodyTag) + bodyTag.size(), notice);
+        return res;
+    }
 
     QByteArray yaml;
     const qsizetype bodyStart = splitFrontMatter(utf8, yaml);

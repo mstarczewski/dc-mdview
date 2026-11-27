@@ -12,6 +12,7 @@
 #include <QPixmap>
 #include <QScrollBar>
 #include <QSettings>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QTimer>
@@ -39,6 +40,8 @@ int main(int argc, char *argv[])
     bool darkMode = false;
     bool showToc = false;
     bool testEsc = false;
+    QStringList expectTexts;
+    QStringList rejectTexts;
     int scrollPct = 0;
     int width = 1100;
     int height = 900;
@@ -55,6 +58,10 @@ int main(int argc, char *argv[])
             showToc = true;
         else if (a == QLatin1String("--test-esc"))
             testEsc = true;
+        else if (a == QLatin1String("--expect-text") && i + 1 < argc)
+            expectTexts.append(QString::fromLocal8Bit(argv[++i]));
+        else if (a == QLatin1String("--reject-text") && i + 1 < argc)
+            rejectTexts.append(QString::fromLocal8Bit(argv[++i]));
         else if (a == QLatin1String("--scroll") && i + 1 < argc)
             scrollPct = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (a == QLatin1String("--width") && i + 1 < argc)
@@ -66,7 +73,13 @@ int main(int argc, char *argv[])
     }
 
     if (mdFile.isEmpty()) {
-        std::fprintf(stderr, "Usage: %s <file.md> [--plugin path] [--screenshot out.png] [--dark] [--toc]\n", argv[0]);
+        std::fprintf(stderr,
+                     "Usage: %s <file.md> [--plugin path] [--screenshot out.png] [--dark] [--toc]\n"
+                     "       [--scroll pct] [--width px] [--height px] [--test-esc]\n"
+                     "       [--expect-text str]... [--reject-text str]...\n"
+                     "--expect-text / --reject-text fail the run unless the rendered document does /\n"
+                     "does not contain the given text (may be repeated).\n",
+                     argv[0]);
         return 2;
     }
 
@@ -139,11 +152,36 @@ int main(int argc, char *argv[])
     const int nextRes = fnLoadNext(host, h, pathUtf8.data(), flags);
     const qint64 warmUs = timer.nsecsElapsed() / 1000;
     std::printf("Warm ListLoadNext: %.2f ms (rc=%d)\n", warmUs / 1000.0, nextRes);
+    if (nextRes != LISTPLUGIN_OK) {
+        std::fprintf(stderr, "FAIL: ListLoadNext could not reload %s\n", pathUtf8.constData());
+        fnClose(h);
+        return 1;
+    }
 
     // Smoke-test WLX search and scroll commands
     QByteArray q = "Markdown";
     const int searchRc = fnSearch(h, q.data(), lcs_findfirst);
     std::printf("ListSearchText(\"Markdown\"): rc=%d\n", searchRc);
+
+    // Assertions on the rendered document, driven through the plugin's own search.
+    bool contentOk = true;
+    const auto checkText = [&](const QString &text, bool mustBeFound) {
+        QByteArray needle = text.toUtf8();
+        const bool found = fnSearch(h, needle.data(), lcs_findfirst | lcs_matchcase) == LISTPLUGIN_OK;
+        const bool pass = (found == mustBeFound);
+        std::printf("%s \"%s\": %s\n", mustBeFound ? "Expect text" : "Reject text", needle.constData(),
+                    pass ? "PASS" : "FAIL");
+        contentOk = contentOk && pass;
+    };
+    for (const QString &t : expectTexts)
+        checkText(t, true);
+    for (const QString &t : rejectTexts)
+        checkText(t, false);
+    if (!contentOk) {
+        std::fprintf(stderr, "FAIL: rendered content does not match --expect-text/--reject-text\n");
+        fnClose(h);
+        return 1;
+    }
 
     // Reload cleanly for unhighlighted screenshot, then scroll to requested %
     if (!screenshotPath.isEmpty()) {
@@ -237,12 +275,15 @@ int main(int argc, char *argv[])
             // 6. Second Esc closes standalone viewer window
             QKeyEvent esc2(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
             QApplication::sendEvent(&win, &esc2);
-        });
-        QTimer::singleShot(800, [&]() {
-            if (win.isVisible()) {
-                std::fprintf(stderr, "FAIL: Second Esc did not close viewer window!\n");
-                app.exit(1);
-            }
+
+            // Armed only now: started earlier, the watchdog could fire inside one of the
+            // processEvents() calls above, while the window is still supposed to be open.
+            QTimer::singleShot(700, &app, [&]() {
+                if (win.isVisible()) {
+                    std::fprintf(stderr, "FAIL: Second Esc did not close viewer window!\n");
+                    app.exit(1);
+                }
+            });
         });
         const int rc = app.exec();
         std::printf("Esc close test: %s\n", rc == 0 ? "PASS" : "FAIL");

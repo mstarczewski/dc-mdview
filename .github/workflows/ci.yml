@@ -7,12 +7,15 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only by default; only the release job below is allowed to write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-linux-qt6:
-    name: Linux (x86_64 Qt6)
+  # Primary target and the only gate for a release: Arch Linux packages are what
+  # CachyOS tracks (rolling Qt 6, KF6, md4c 0.6).
+  build-arch:
+    name: Arch Linux / CachyOS (x86_64, Qt6, md4c 0.6)
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -26,6 +29,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configure CMake
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -40,32 +45,104 @@ jobs:
             nm -D --defined-only build/mdview.wlx | grep -q " T ${sym}$"
           done
 
+      # --expect-text / --reject-text assert on the rendered document: alert
+      # titles, the front-matter label and the diagram label exist only in the
+      # rendering, while raw [!TIP] / [^1] markers must be gone once md4c 0.6
+      # has parsed alerts and footnotes.
       - name: Run headless WLX & UX regression tests
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          ./build/mdview_test samples/showcase.md --test-esc
-          ./build/mdview_test samples/test_all.md --width 1600 --height 900 --test-esc
+          ./build/mdview_test samples/showcase.md --test-esc \
+            --expect-text "front matter" --expect-text "Tip" --expect-text "Warning" \
+            --reject-text "[!TIP]" --reject-text "[^1]" \
+            --reject-text "Incompatible md4c library"
+          ./build/mdview_test samples/test_all.md --width 1600 --height 900 --test-esc \
+            --expect-text "front matter" --expect-text "(diagram source)" \
+            --reject-text "[!NOTE]" --reject-text "[!CAUTION]" --reject-text "[^arch]"
 
+      # The binary links the rolling Qt 6 / md4c of the build day, so it is an
+      # Arch Linux / CachyOS artifact; BUILD-INFO.txt records the exact versions.
       - name: Package release artifact
         run: |
-          mkdir -p dist/dc-mdview
-          cp build/mdview.wlx LICENSE README.md dist/dc-mdview/
-          tar -czf dc-mdview-linux-x86_64-qt6.tar.gz -C dist dc-mdview
+          mkdir -p pkg/dc-mdview out
+          cp build/mdview.wlx LICENSE README.md pkg/dc-mdview/
+          pacman -Q qt6-base qt6-svg md4c syntax-highlighting > pkg/dc-mdview/BUILD-INFO.txt
+          tar -czf out/dc-mdview-archlinux-x86_64-qt6.tar.gz -C pkg dc-mdview
+          cp build/mdview.wlx out/
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dc-mdview-linux-x86_64-qt6
-          path: |
-            build/mdview.wlx
-            dc-mdview-linux-x86_64-qt6.tar.gz
+          name: dc-mdview-archlinux-x86_64-qt6
+          path: out/
+          if-no-files-found: error
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  # Best-effort check of the md4c 0.5.x code path (no alerts, footnotes or the
+  # 0.6 inline extensions). Arch/CachyOS is the priority, so a failure here is
+  # reported but never blocks the workflow or a release.
+  build-debian:
+    name: Debian 13 compatibility (Qt 6.8, md4c 0.5)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    container:
+      image: debian:13
+
+    steps:
+      - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y \
+            ca-certificates git cmake ninja-build g++ \
+            qt6-base-dev qt6-svg-dev qt6-qpa-plugins \
+            libmd4c-dev libkf6syntaxhighlighting-dev \
+            fonts-dejavu-core
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          generate_release_notes: true
-          files: |
-            dc-mdview-linux-x86_64-qt6.tar.gz
-            build/mdview.wlx
+          persist-credentials: false
+
+      - name: Configure CMake
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build mdview.wlx and test host
+        run: cmake --build build
+
+      - name: Run headless WLX & UX regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./build/mdview_test samples/showcase.md --test-esc --expect-text "front matter" \
+            --reject-text "Incompatible md4c library"
+          ./build/mdview_test samples/test_all.md --width 1600 --height 900 --test-esc \
+            --expect-text "front matter" --expect-text "(diagram source)"
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-arch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dc-mdview-archlinux-x86_64-qt6
+          path: out
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --generate-notes --verify-tag
+          fi
