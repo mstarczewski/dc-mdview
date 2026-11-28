@@ -131,12 +131,12 @@ int main(int argc, char *argv[])
     auto *host = new QWidget(&win);
     win.setCentralWidget(host);
     win.resize(width, height);
-    win.show();
-    QApplication::processEvents();
 
     QByteArray pathUtf8 = QFileInfo(mdFile).absoluteFilePath().toUtf8();
     const int flags = darkMode ? lcp_darkmode : 0;
 
+    // Same order as Double Commander: ListLoad runs on a not-yet-shown Lister
+    // window, which is only shown and resized afterwards.
     QElapsedTimer timer;
     timer.start();
     HANDLE h = fnLoad(host, pathUtf8.data(), flags);
@@ -146,6 +146,25 @@ int main(int argc, char *argv[])
         return 1;
     }
     std::printf("Cold ListLoad: %.2f ms\n", coldUs / 1000.0);
+
+    win.show();
+    {
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 200)
+            QApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    {
+        auto *tb = win.findChild<QTextBrowser *>();
+        const int initialScroll = tb ? tb->verticalScrollBar()->value() : -1;
+        const int maxScroll = tb ? tb->verticalScrollBar()->maximum() : -1;
+        std::printf("Initial position after open: scrollY=%d of %d (%s)\n", initialScroll, maxScroll,
+                    initialScroll == 0 ? "PASS" : "FAIL");
+        if (initialScroll != 0) {
+            fnClose(h);
+            return 1;
+        }
+    }
 
     // Measure warm ListLoadNext (Ctrl+Q / N/P switching)
     timer.restart();

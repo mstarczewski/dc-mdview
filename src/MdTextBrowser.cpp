@@ -201,6 +201,14 @@ void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &op
     document()->setDocumentMargin(0);
     document()->setDefaultStyleSheet(MarkdownRenderer::styleSheet(opt));
     document()->setHtml(html);
+
+    // document()->setHtml() leaves the text cursor at the END of the inserted
+    // content; QTextEdit::showEvent() then calls ensureCursorVisible() and the
+    // view jumps to the bottom. Park the cursor at the start of the document.
+    QTextCursor startCursor(document());
+    startCursor.movePosition(QTextCursor::Start);
+    setTextCursor(startCursor);
+
     updateColumnMargins();
     if (viewport() && viewport()->width() > 40)
         document()->setTextWidth(viewport()->width());
