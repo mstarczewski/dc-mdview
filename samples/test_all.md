@@ -170,6 +170,9 @@ Spróbuj zmienić szerokość okna albo przełączyć przycisk **Column** na pas
 ### 8.7. Brakujący obrazek (test eleganckiego placeholdera)
 ![Nieistniejący plik](nieistniejacy_obrazek_test.png)
 
+### 8.8. Animowany GIF (`QMovie`, lokalny / Base64 / sieciowy)
+![Animowany GIF testowy](anim.gif)
+
 ---
 
 ## 9. Bloki kodu z kolorowaniem składni

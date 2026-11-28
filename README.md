@@ -37,7 +37,7 @@ Fast, native **WLX (Lister)** Markdown preview plugin for **Double Commander (Qt
   - YAML front matter highlighting, `==highlight==`, `~~strikethrough~~`, `++insert++`, `^superscript^`, `~subscript~`, `||spoiler||`, `<kbd>`
 - **Syntax highlighting for 300+ languages:** Powered by system **KDE Frameworks 6 (`KSyntaxHighlighting`)** with GitHub Light / GitHub Dark themes.
 - **Native LaTeX math renderer (pure C++, zero JS):** Inline `$...$` and centered display `$$...$$` formulas with superscripts/subscripts, fractions, square roots, integrals, sums, and Greek symbols.
-- **Images & graphics:** Local PNG/JPG/GIF (plus WebP when the optional Qt image-format plugins are installed), crisp HiDPI **SVG** (`Qt6::Svg`), automatic downscaling to reading column width, inline `data:` URIs, and toggleable asynchronous `http(s)://` remote image loading.
+- **Images & graphics:** Local PNG/JPG/GIF (plus WebP when the optional Qt image-format plugins are installed), **animated GIF & WebP playback** (`QMovie`, paused automatically when hidden), crisp HiDPI **SVG** (`Qt6::Svg`), automatic downscaling to reading column width, inline `data:` URIs, and toggleable asynchronous `http(s)://` remote image loading.
 - **Rich viewer UX:**
   - Collapsible **Table of Contents (TOC)** sidebar with active-section tracking
   - Live **Find bar** (`Ctrl+F`) with match highlighting & count, plus Double Commander's `F7` (`ListSearchText`)
@@ -55,7 +55,7 @@ Fast, native **WLX (Lister)** Markdown preview plugin for **Double Commander (Qt
 | :--- | :--- |
 | `Esc` | Close Find bar (if open), otherwise close `F3` Lister window (safe in `Ctrl+Q`) |
 | `PgUp` / `PgDn` / `Space` | Scroll page up / down |
-| `↑` / `↓` / `Home` / `End` | Scroll lines / jump to top or bottom |
+| `↑` / `↓` / `Home` / `End` / `Ctrl+Home` / `Ctrl+End` | Scroll lines / jump to top or bottom |
 | `Ctrl+F` | Open live Find bar |
 | `Ctrl+T` | Toggle Table of Contents (TOC) sidebar |
 | `Ctrl+U` | Toggle raw Markdown source view |

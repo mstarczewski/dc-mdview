@@ -1064,6 +1064,11 @@ bool MdViewerWidget::handleViewerKeyEvent(QKeyEvent *ke, bool fromOuterWindow)
             printDocument();
             return true;
         }
+        if ((key == Qt::Key_Home || key == Qt::Key_End) && !m_findEdit->hasFocus()) {
+            if (QScrollBar *sb = m_browser->verticalScrollBar())
+                sb->setValue(key == Qt::Key_Home ? sb->minimum() : sb->maximum());
+            return true;
+        }
     } else if (mods == Qt::AltModifier) {
         if (key == Qt::Key_Left) {
             navigateBack();
@@ -1135,7 +1140,8 @@ bool MdViewerWidget::eventFilter(QObject *watched, QEvent *event)
         const bool wantOverride =
             (mods == Qt::ControlModifier &&
              (key == Qt::Key_F || key == Qt::Key_T || key == Qt::Key_U || key == Qt::Key_P ||
-              key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_Minus || key == Qt::Key_0)) ||
+              key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_Minus || key == Qt::Key_0 ||
+              ((key == Qt::Key_Home || key == Qt::Key_End) && !m_findEdit->hasFocus()))) ||
             (mods == Qt::NoModifier && (key == Qt::Key_Escape || key == Qt::Key_F5));
         if (wantOverride) {
             ke->accept();

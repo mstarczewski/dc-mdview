@@ -9,7 +9,9 @@
 #include <QTextBrowser>
 #include <QUrl>
 
+class QBuffer;
 class QLabel;
+class QMovie;
 class QNetworkAccessManager;
 
 class MdTextBrowser final : public QTextBrowser
@@ -18,6 +20,7 @@ class MdTextBrowser final : public QTextBrowser
 
 public:
     explicit MdTextBrowser(QWidget *parent = nullptr);
+    ~MdTextBrowser() override;
 
     void setBaseDir(const QString &dir, const QString &canonicalDir = QString());
     void setPaletteColors(const MdPalette &pal);
@@ -42,17 +45,26 @@ signals:
 protected:
     QVariant loadResource(int type, const QUrl &name) override;
     void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
+    struct AnimatedImage {
+        QUrl resourceKey;
+        QBuffer *buffer = nullptr;
+        QMovie *movie = nullptr;
+        bool started = false;
+    };
+
     void updateColumnMargins();
     int effectiveColumnWidth() const;
     int maxImageWidth() const;
     QImage renderSvg(const QByteArray &svgData) const;
-    QImage decodeRasterImage(const QByteArray &data) const;
+    QImage cacheAndDecodeImage(const QString &key, const QUrl &resourceKey, const QByteArray &data,
+                               const QString &hintPath);
     QImage scaleToFit(const QImage &src) const;
     QImage placeholderImage(const QString &label) const;
     void fetchRemoteImage(const QUrl &url, const QUrl &resourceKey);
@@ -66,11 +78,14 @@ private:
     bool m_remoteImages = true;
     int m_zoom = 100;
     int m_lastImageMaxW = 0;
+    uint64_t m_loadGeneration = 0;
+    bool m_hasActiveImages = false;
 
-    // Raw unscaled images and raw SVG sources keyed by resource URL string so
-    // window resizes and initial show() always produce crisp, properly sized images.
+    // Raw unscaled images, raw SVG sources, and active QMovie animations keyed by
+    // resource URL string so resizes/show() stay crisp and animations run smoothly.
     QHash<QString, QImage> m_rawImages;
     QHash<QString, QByteArray> m_rawSvgs;
+    QHash<QString, AnimatedImage> m_movies;
     QSet<QString> m_pendingUrls;
     QSet<QString> m_failedUrls;
 

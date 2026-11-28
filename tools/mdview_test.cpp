@@ -9,6 +9,7 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMainWindow>
+#include <QMovie>
 #include <QPixmap>
 #include <QScrollBar>
 #include <QSettings>
@@ -256,6 +257,27 @@ int main(int argc, char *argv[])
                 return;
             }
 
+            // 2b. Ctrl+End jumps to bottom, Ctrl+Home jumps back to top
+            QKeyEvent ctrlEnd(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
+            QApplication::sendEvent(&win, &ctrlEnd);
+            QApplication::processEvents();
+            const int afterCtrlEnd = sb->value();
+            std::printf("Ctrl+End test: scrollY=%d of %d (%s)\n", afterCtrlEnd, sb->maximum(),
+                        afterCtrlEnd == sb->maximum() && afterCtrlEnd > 0 ? "PASS" : "FAIL");
+            if (afterCtrlEnd != sb->maximum() || afterCtrlEnd <= 0) {
+                app.exit(1);
+                return;
+            }
+
+            QKeyEvent ctrlHome(QEvent::KeyPress, Qt::Key_Home, Qt::ControlModifier);
+            QApplication::sendEvent(tb, &ctrlHome);
+            QApplication::processEvents();
+            std::printf("Ctrl+Home test: scrollY=%d (%s)\n", sb->value(), sb->value() == 0 ? "PASS" : "FAIL");
+            if (sb->value() != 0) {
+                app.exit(1);
+                return;
+            }
+
             // 3. Mouse wheel on far-left dark margin (x=10)
             const QPointF marginPos(10.0, 200.0);
             QWheelEvent wheel(marginPos, tb->viewport()->mapToGlobal(marginPos), QPoint(0, 0), QPoint(0, -120),
@@ -266,6 +288,22 @@ int main(int argc, char *argv[])
             if (sb->value() <= 0) {
                 app.exit(1);
                 return;
+            }
+
+            // 3b. Verify animated GIF playback if the document contains one
+            if (auto *movie = tb->findChild<QMovie *>()) {
+                const int startFrame = movie->currentFrameNumber();
+                QElapsedTimer animWait;
+                animWait.start();
+                while (animWait.elapsed() < 350 && movie->currentFrameNumber() == startFrame)
+                    QApplication::processEvents(QEventLoop::AllEvents, 20);
+                const bool animOk = (movie->state() == QMovie::Running) && (movie->currentFrameNumber() != startFrame);
+                std::printf("Animated GIF test: frame %d -> %d (%s)\n", startFrame, movie->currentFrameNumber(),
+                            animOk ? "PASS" : "FAIL");
+                if (!animOk) {
+                    app.exit(1);
+                    return;
+                }
             }
 
             // 4. Ctrl+F opens find bar even when sent to top-level window

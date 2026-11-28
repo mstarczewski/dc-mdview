@@ -7,11 +7,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHideEvent>
 #include <QImageReader>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMimeData>
+#include <QMovie>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -67,6 +69,11 @@ MdTextBrowser::MdTextBrowser(QWidget *parent)
 
     connect(this, &QTextBrowser::anchorClicked, this, &MdTextBrowser::linkActivated);
     connect(this, QOverload<const QUrl &>::of(&QTextBrowser::highlighted), this, &MdTextBrowser::updateLinkPreview);
+}
+
+MdTextBrowser::~MdTextBrowser()
+{
+    clearImageCaches();
 }
 
 void MdTextBrowser::setBaseDir(const QString &dir, const QString &canonicalDir)
@@ -143,6 +150,15 @@ void MdTextBrowser::setZoomPercent(int percent)
 
 void MdTextBrowser::clearImageCaches()
 {
+    ++m_loadGeneration;
+    for (auto &anim : m_movies) {
+        if (anim.movie) {
+            anim.movie->stop();
+            delete anim.movie;
+        }
+        delete anim.buffer;
+    }
+    m_movies.clear();
     m_rawImages.clear();
     m_rawSvgs.clear();
     m_pendingUrls.clear();
@@ -196,6 +212,18 @@ void MdTextBrowser::updateColumnMargins()
 
 void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &opt)
 {
+    m_hasActiveImages = html.contains(QLatin1String("<img"), Qt::CaseInsensitive);
+    for (auto &anim : m_movies) {
+        if (!anim.movie)
+            continue;
+        if (!m_hasActiveImages) {
+            if (anim.movie->state() == QMovie::Running)
+                anim.movie->setPaused(true);
+        } else if (isVisible() && anim.movie->state() == QMovie::Paused) {
+            anim.movie->setPaused(false);
+        }
+    }
+
     m_lastImageMaxW = maxImageWidth();
     document()->clear();
     document()->setDocumentMargin(0);
@@ -236,16 +264,86 @@ QImage MdTextBrowser::renderSvg(const QByteArray &svgData) const
     return img;
 }
 
-QImage MdTextBrowser::decodeRasterImage(const QByteArray &data) const
+QImage MdTextBrowser::cacheAndDecodeImage(const QString &key, const QUrl &resourceKey, const QByteArray &data,
+                                          const QString &hintPath)
 {
     if (data.isEmpty())
         return {};
+
+    if (looksLikeSvg(data, hintPath)) {
+        const QImage img = renderSvg(data);
+        if (!img.isNull())
+            m_rawSvgs.insert(key, data);
+        return img;
+    }
+
+    // Detect animated GIF / WebP and play smoothly via QMovie
+    {
+        QBuffer probe;
+        probe.setData(data);
+        probe.open(QIODevice::ReadOnly);
+        QImageReader reader(&probe);
+        if (reader.supportsAnimation() && reader.imageCount() != 1) {
+            AnimatedImage anim;
+            anim.resourceKey = resourceKey;
+            anim.buffer = new QBuffer(this);
+            anim.buffer->setData(data);
+            anim.buffer->open(QIODevice::ReadOnly);
+
+            anim.movie = new QMovie(anim.buffer, QByteArray(), this);
+            if (anim.movie->isValid() && anim.movie->frameCount() != 1 && anim.movie->jumpToFrame(0)) {
+                const QImage first = anim.movie->currentImage();
+                if (!first.isNull()) {
+                    // Cache decoded RGBA frames only when estimated memory <= 32 MiB.
+                    constexpr qint64 kMaxCacheBytes = 32LL * 1024 * 1024;
+                    const int frames = anim.movie->frameCount();
+                    const bool allowCache = (frames > 1) && (qint64(first.sizeInBytes()) * frames <= kMaxCacheBytes);
+                    anim.movie->setCacheMode(allowCache ? QMovie::CacheAll : QMovie::CacheNone);
+
+                    // Clean up any existing entry for the same key before replacing.
+                    if (auto prev = m_movies.take(key); prev.movie || prev.buffer) {
+                        if (prev.movie) {
+                            prev.movie->stop();
+                            delete prev.movie;
+                        }
+                        delete prev.buffer;
+                    }
+
+                    QMovie *moviePtr = anim.movie;
+                    connect(moviePtr, &QMovie::frameChanged, this, [this, resourceKey, moviePtr]() {
+                        if (!isVisible() || !m_hasActiveImages)
+                            return;
+                        const QImage frame = moviePtr->currentImage();
+                        if (frame.isNull())
+                            return;
+                        document()->addResource(QTextDocument::ImageResource, resourceKey, scaleToFit(frame));
+                        if (viewport())
+                            viewport()->update();
+                    });
+                    if (isVisible() && m_hasActiveImages) {
+                        anim.started = true;
+                        moviePtr->start();
+                    }
+                    m_movies.insert(key, anim);
+                    return scaleToFit(first);
+                }
+            }
+            delete anim.movie;
+            delete anim.buffer;
+        }
+    }
+
     QBuffer buf;
     buf.setData(data);
     buf.open(QIODevice::ReadOnly);
     QImageReader reader(&buf);
     reader.setAutoTransform(true);
-    return reader.read();
+    const QImage img = reader.read();
+    if (!img.isNull()) {
+        m_rawImages.insert(key, img);
+        return scaleToFit(img);
+    }
+    return {};
 }
 
 QImage MdTextBrowser::scaleToFit(const QImage &src) const
@@ -300,8 +398,11 @@ void MdTextBrowser::fetchRemoteImage(const QUrl &url, const QUrl &resourceKey)
         if (received > kMaxRemoteImageBytes)
             reply->abort();
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, resourceKey, key]() {
+    const uint64_t gen = m_loadGeneration;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, resourceKey, key, gen]() {
         reply->deleteLater();
+        if (gen != m_loadGeneration)
+            return;
         m_pendingUrls.remove(key);
 
         if (reply->error() != QNetworkReply::NoError) {
@@ -314,18 +415,7 @@ void MdTextBrowser::fetchRemoteImage(const QUrl &url, const QUrl &resourceKey)
             return;
         }
 
-        QImage rendered;
-        if (looksLikeSvg(data, reply->url().path())) {
-            rendered = renderSvg(data);
-            if (!rendered.isNull())
-                m_rawSvgs.insert(key, data);
-        } else {
-            const QImage img = decodeRasterImage(data);
-            if (!img.isNull()) {
-                m_rawImages.insert(key, img);
-                rendered = scaleToFit(img);
-            }
-        }
+        const QImage rendered = cacheAndDecodeImage(key, resourceKey, data, reply->url().path());
         if (rendered.isNull()) {
             m_failedUrls.insert(key);
             return;
@@ -345,12 +435,14 @@ QVariant MdTextBrowser::loadResource(int type, const QUrl &name)
         return QTextBrowser::loadResource(type, name);
 
     const QString key = name.toString();
+    if (auto animIt = m_movies.constFind(key); animIt != m_movies.constEnd() && animIt->movie)
+        return scaleToFit(animIt->movie->currentImage());
     if (auto svgIt = m_rawSvgs.constFind(key); svgIt != m_rawSvgs.constEnd())
         return renderSvg(*svgIt);
     if (auto cached = m_rawImages.constFind(key); cached != m_rawImages.constEnd())
         return scaleToFit(*cached);
 
-    // Handle data: URIs (e.g. embedded base64 PNG/SVG images)
+    // Handle data: URIs (e.g. embedded base64 PNG/GIF/SVG images)
     if (name.scheme().compare(QLatin1String("data"), Qt::CaseInsensitive) == 0) {
         const QString raw = name.toString();
         const qsizetype comma = raw.indexOf(u',');
@@ -363,19 +455,9 @@ QVariant MdTextBrowser::loadResource(int type, const QUrl &name)
                 payload = QUrl::fromPercentEncoding(payload).toUtf8();
             const QString hint = meta.contains(QLatin1String("svg"), Qt::CaseInsensitive) ? QStringLiteral(".svg")
                                                                                          : QString();
-            if (looksLikeSvg(payload, hint)) {
-                const QImage img = renderSvg(payload);
-                if (!img.isNull()) {
-                    m_rawSvgs.insert(key, payload);
-                    return img;
-                }
-            } else {
-                const QImage img = decodeRasterImage(payload);
-                if (!img.isNull()) {
-                    m_rawImages.insert(key, img);
-                    return scaleToFit(img);
-                }
-            }
+            const QImage img = cacheAndDecodeImage(key, name, payload, hint);
+            if (!img.isNull())
+                return img;
         }
         return placeholderImage(QStringLiteral("[invalid data image]"));
     }
@@ -416,20 +498,9 @@ QVariant MdTextBrowser::loadResource(int type, const QUrl &name)
         QFile f(localPath);
         if (!f.open(QIODevice::ReadOnly))
             continue;
-        const QByteArray data = f.readAll();
-        if (looksLikeSvg(data, localPath)) {
-            const QImage img = renderSvg(data);
-            if (!img.isNull()) {
-                m_rawSvgs.insert(key, data);
-                return img;
-            }
-        } else {
-            const QImage img = decodeRasterImage(data);
-            if (!img.isNull()) {
-                m_rawImages.insert(key, img);
-                return scaleToFit(img);
-            }
-        }
+        const QImage img = cacheAndDecodeImage(key, name, f.readAll(), localPath);
+        if (!img.isNull())
+            return img;
     }
 
     const QString fallbackName = candidates.isEmpty() ? key : QFileInfo(candidates.first()).fileName();
@@ -438,7 +509,7 @@ QVariant MdTextBrowser::loadResource(int type, const QUrl &name)
 
 void MdTextBrowser::rescaleCachedImages(bool force)
 {
-    if (m_rawImages.isEmpty() && m_rawSvgs.isEmpty())
+    if (m_rawImages.isEmpty() && m_rawSvgs.isEmpty() && m_movies.isEmpty())
         return;
     const int newW = maxImageWidth();
     if (!force && qAbs(newW - m_lastImageMaxW) < 12)
@@ -449,6 +520,13 @@ void MdTextBrowser::rescaleCachedImages(bool force)
         document()->addResource(QTextDocument::ImageResource, QUrl(it.key()), scaleToFit(it.value()));
     for (auto it = m_rawSvgs.constBegin(); it != m_rawSvgs.constEnd(); ++it)
         document()->addResource(QTextDocument::ImageResource, QUrl(it.key()), renderSvg(it.value()));
+    for (auto it = m_movies.constBegin(); it != m_movies.constEnd(); ++it) {
+        if (it->movie) {
+            const QImage frame = it->movie->currentImage();
+            if (!frame.isNull())
+                document()->addResource(QTextDocument::ImageResource, it->resourceKey, scaleToFit(frame));
+        }
+    }
 
     if (viewport() && viewport()->width() > 40)
         document()->setTextWidth(viewport()->width());
@@ -459,10 +537,31 @@ void MdTextBrowser::rescaleCachedImages(bool force)
 void MdTextBrowser::showEvent(QShowEvent *event)
 {
     QTextBrowser::showEvent(event);
+    if (m_hasActiveImages) {
+        for (auto &anim : m_movies) {
+            if (!anim.movie)
+                continue;
+            if (!anim.started) {
+                anim.started = true;
+                anim.movie->start();
+            } else if (anim.movie->state() == QMovie::Paused) {
+                anim.movie->setPaused(false);
+            }
+        }
+    }
     QTimer::singleShot(0, this, [this]() {
         updateColumnMargins();
         rescaleCachedImages(true);
     });
+}
+
+void MdTextBrowser::hideEvent(QHideEvent *event)
+{
+    for (auto &anim : m_movies) {
+        if (anim.movie && anim.movie->state() == QMovie::Running)
+            anim.movie->setPaused(true);
+    }
+    QTextBrowser::hideEvent(event);
 }
 
 void MdTextBrowser::resizeEvent(QResizeEvent *event)
@@ -475,8 +574,21 @@ void MdTextBrowser::resizeEvent(QResizeEvent *event)
 void MdTextBrowser::keyPressEvent(QKeyEvent *event)
 {
     const Qt::KeyboardModifiers mods = event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
-    if (mods == Qt::NoModifier) {
-        QScrollBar *sb = verticalScrollBar();
+    QScrollBar *sb = verticalScrollBar();
+    if (mods == Qt::ControlModifier) {
+        if (event->key() == Qt::Key_Home) {
+            if (sb)
+                sb->setValue(sb->minimum());
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_End) {
+            if (sb)
+                sb->setValue(sb->maximum());
+            event->accept();
+            return;
+        }
+    } else if (mods == Qt::NoModifier) {
         switch (event->key()) {
         case Qt::Key_PageDown:
             if (sb)
