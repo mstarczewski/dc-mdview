@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QByteArray>
+#include <QHash>
+#include <QImage>
 #include <QList>
 #include <QString>
 
@@ -16,6 +18,7 @@ struct MdPalette {
 struct RenderOptions {
     MdPalette pal;
     double basePt = 10.0;
+    double dpr = 1.0;
     QString bodyFamily;
     QString monoFamily;
 };
@@ -29,6 +32,7 @@ struct TocEntry {
 struct RenderResult {
     QString html;
     QList<TocEntry> toc;
+    QHash<QString, QImage> mathImages;
     bool hasImages = false;
 };
 

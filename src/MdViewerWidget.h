@@ -100,6 +100,8 @@ private:
     bool m_sourceMode = false;
     bool m_dcDarkHint = false;
     bool m_hasDcDarkHint = false;
+    double m_lastRenderedDpr = 1.0;
+    bool m_hasMathFormulas = false;
     QList<TocEntry> m_toc;
     QList<QTreeWidgetItem *> m_tocItems;
 

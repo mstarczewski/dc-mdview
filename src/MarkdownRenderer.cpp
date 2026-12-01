@@ -178,6 +178,8 @@ public:
 
     QList<TocEntry> toc;
     QHash<QString, int> slugCount;
+    QHash<QString, QImage> mathImages;
+    int mathCounter = 0;
     bool hasImages = false;
 
     // ---------------------------------------------------------------- helpers
@@ -630,10 +632,32 @@ public:
             out() += QStringLiteral("</s>");
             break;
         case MD_SPAN_LATEXMATH:
-        case MD_SPAN_LATEXMATH_DISPLAY:
+        case MD_SPAN_LATEXMATH_DISPLAY: {
             inMath = false;
-            out() += MathRenderer::toHtml(mathText, mathDisplay, o);
+            const QString raw = mathText.trimmed();
+            const auto rendered = MathRenderer::renderImage(raw, mathDisplay, o);
+            if (rendered.ok) {
+                const QString key = QStringLiteral("math://formula/%1").arg(mathCounter++);
+                mathImages.insert(key, rendered.image);
+                const QString esc = raw.toHtmlEscaped();
+                if (mathDisplay) {
+                    out() += QStringLiteral(
+                                 "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" bgcolor=\"%1\" "
+                                 "style=\"margin-top:6px; margin-bottom:14px; border-style:none;\">"
+                                 "<tr><td align=\"center\" style=\"padding:10px 14px;\">"
+                                 "<img src=\"%2\" alt=\"%3\" title=\"%3\">"
+                                 "</td></tr></table>")
+                                 .arg(p.codeBg, key, esc);
+                } else {
+                    out() += QStringLiteral("<img src=\"%1\" alt=\"%2\" title=\"%2\" "
+                                            "style=\"vertical-align:middle;\">")
+                                 .arg(key, esc);
+                }
+            } else if (!raw.isEmpty()) {
+                out() += QStringLiteral("<i>") + raw.toHtmlEscaped() + QStringLiteral("</i>");
+            }
             break;
+        }
 #ifdef MD_FLAG_SPOILERS
         case MD_SPAN_SPOILER:
 #endif
@@ -990,7 +1014,8 @@ RenderResult MarkdownRenderer::render(const QByteArray &utf8, const RenderOption
     RenderResult res;
     res.html = QStringLiteral("<html><body>") + r.out() + QStringLiteral("</body></html>");
     res.toc = r.toc;
-    res.hasImages = r.hasImages || r.out().contains(QLatin1String("<img"), Qt::CaseInsensitive);
+    res.mathImages = std::move(r.mathImages);
+    res.hasImages = r.hasImages || !res.mathImages.isEmpty() || r.out().contains(QLatin1String("<img"), Qt::CaseInsensitive);
     return res;
 }
 

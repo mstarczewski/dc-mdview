@@ -29,7 +29,8 @@ public:
     void setZoomPercent(int percent);
     void clearImageCaches();
 
-    void setMarkdownHtml(const QString &html, const RenderOptions &opt);
+    void setMarkdownHtml(const QString &html, const RenderOptions &opt,
+                         const QHash<QString, QImage> &mathImages = {});
     void rescaleCachedImages(bool force = false);
 
     void copyHtmlToClipboard() const;

@@ -388,6 +388,7 @@ RenderOptions MdViewerWidget::currentRenderOptions() const
     opt.pal = isDarkActive() ? MdPalette::darkPalette() : MdPalette::lightPalette();
     const double sysPt = qMax(9.0, QApplication::font().pointSizeF());
     opt.basePt = sysPt * (MdSettings::get().zoom / 100.0);
+    opt.dpr = m_browser ? m_browser->devicePixelRatioF() : devicePixelRatioF();
     opt.bodyFamily = QApplication::font().family();
     opt.monoFamily = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
     return opt;
@@ -523,10 +524,12 @@ void MdViewerWidget::rerender(bool preserveScroll)
 {
     const int oldScroll = preserveScroll ? m_browser->verticalScrollBar()->value() : 0;
     const RenderOptions opt = currentRenderOptions();
+    m_lastRenderedDpr = opt.dpr;
     const RenderResult res =
         m_sourceMode ? MarkdownRenderer::renderSource(m_rawUtf8, opt) : MarkdownRenderer::render(m_rawUtf8, opt);
+    m_hasMathFormulas = !res.mathImages.isEmpty();
 
-    m_browser->setMarkdownHtml(res.html, opt);
+    m_browser->setMarkdownHtml(res.html, opt, res.mathImages);
     if (!m_sourceMode)
         populateToc(res.toc);
 
@@ -1114,12 +1117,18 @@ void MdViewerWidget::showEvent(QShowEvent *event)
     QWidget::showEvent(event);
     QTimer::singleShot(0, this, [this]() {
         attachStandaloneWindowFilter();
+        const double dpr = m_browser ? m_browser->devicePixelRatioF() : devicePixelRatioF();
+        if (m_hasMathFormulas && qAbs(dpr - m_lastRenderedDpr) > 0.01)
+            rerender(true);
         if (isStandaloneViewerWindow() && !m_findBar->isVisible())
             m_browser->setFocus(Qt::OtherFocusReason);
     });
     // Second pass after Lazarus/Wayland window activation settles
     QTimer::singleShot(60, this, [this]() {
         attachStandaloneWindowFilter();
+        const double dpr = m_browser ? m_browser->devicePixelRatioF() : devicePixelRatioF();
+        if (m_hasMathFormulas && qAbs(dpr - m_lastRenderedDpr) > 0.01)
+            rerender(true);
         if (isStandaloneViewerWindow() && !m_findBar->isVisible() && !m_tocTree->hasFocus())
             m_browser->setFocus(Qt::OtherFocusReason);
     });
@@ -1131,6 +1140,9 @@ bool MdViewerWidget::eventFilter(QObject *watched, QEvent *event)
     if (watched == parentWidget() && event->type() == QEvent::Resize) {
         setGeometry(parentWidget()->rect());
     } else if (watched == m_watchedTopWindow && event->type() == QEvent::WindowActivate) {
+        const double dpr = m_browser ? m_browser->devicePixelRatioF() : devicePixelRatioF();
+        if (m_hasMathFormulas && qAbs(dpr - m_lastRenderedDpr) > 0.01)
+            rerender(true);
         if (isStandaloneViewerWindow() && !m_findBar->isVisible() && !m_tocTree->hasFocus())
             m_browser->setFocus(Qt::OtherFocusReason);
     } else if (event->type() == QEvent::ShortcutOverride) {

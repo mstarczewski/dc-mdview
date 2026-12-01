@@ -1,14 +1,72 @@
 #include "MathRenderer.h"
 
+#include <QColor>
+#include <QFont>
+#include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QHash>
+#include <QPainter>
+#include <QPainterPath>
+#include <QSet>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
 
 namespace {
 
-QString mathFontCss(const RenderOptions &o, double factor)
+// Select a true serif font (with real italic & bold faces) for variables/text,
+// and an OpenType TeX math font specifically for tall operators (∫, ∑, ∏).
+QString serifMathFamily()
 {
-    return QStringLiteral("font-family:'STIX Two Math','Cambria Math','DejaVu Serif','Liberation Serif',serif; "
-                          "font-size:%1pt;")
-        .arg(o.basePt * factor, 0, 'f', 1);
+    static const QString family = []() {
+        const QStringList preferred = {
+            QStringLiteral("STIX Two Text"),
+            QStringLiteral("Noto Serif"),
+            QStringLiteral("Liberation Serif"),
+            QStringLiteral("DejaVu Serif"),
+            QStringLiteral("Georgia"),
+        };
+        const QStringList available = QFontDatabase::families();
+        for (const QString &name : preferred) {
+            if (available.contains(name, Qt::CaseInsensitive))
+                return name;
+        }
+        return QStringLiteral("serif");
+    }();
+    return family;
+}
+
+QString bigOpMathFamily()
+{
+    static const QString family = []() {
+        const QStringList preferred = {
+            QStringLiteral("DejaVu Math TeX Gyre"),
+            QStringLiteral("STIX Two Math"),
+            QStringLiteral("Latin Modern Math"),
+            QStringLiteral("Cambria Math"),
+            QStringLiteral("Noto Sans Math"),
+        };
+        const QStringList available = QFontDatabase::families();
+        for (const QString &name : preferred) {
+            if (available.contains(name, Qt::CaseInsensitive))
+                return name;
+        }
+        return serifMathFamily();
+    }();
+    return family;
+}
+
+QFont makeMathFont(double ptSize, bool italic = false, bool bold = false, const QString &overrideFamily = QString())
+{
+    QFont f(overrideFamily.isEmpty() ? serifMathFamily() : overrideFamily);
+    f.setPointSizeF(qMax(5.8, ptSize));
+    f.setItalic(italic);
+    f.setBold(bold);
+    f.setHintingPreference(QFont::PreferVerticalHinting);
+    f.setStyleStrategy(QFont::PreferAntialias);
+    return f;
 }
 
 const QHash<QString, QString> &symbolMap()
@@ -56,7 +114,7 @@ const QHash<QString, QString> &symbolMap()
         {QStringLiteral("Phi"), QStringLiteral("\u03A6")},
         {QStringLiteral("Psi"), QStringLiteral("\u03A8")},
         {QStringLiteral("Omega"), QStringLiteral("\u03A9")},
-        // Operators & relations
+        // Binary / relational / miscellaneous symbols
         {QStringLiteral("pm"), QStringLiteral("\u00B1")},
         {QStringLiteral("mp"), QStringLiteral("\u2213")},
         {QStringLiteral("times"), QStringLiteral("\u00D7")},
@@ -137,8 +195,7 @@ const QHash<QString, QString> &symbolMap()
         {QStringLiteral("rfloor"), QStringLiteral("\u230B")},
         {QStringLiteral("lceil"), QStringLiteral("\u2308")},
         {QStringLiteral("rceil"), QStringLiteral("\u2309")},
-        {QStringLiteral("mid"), QStringLiteral(" | ")},
-        // Big operators (when used without explicit limits)
+        {QStringLiteral("mid"), QStringLiteral("|")},
         {QStringLiteral("sum"), QStringLiteral("\u2211")},
         {QStringLiteral("prod"), QStringLiteral("\u220F")},
         {QStringLiteral("coprod"), QStringLiteral("\u2210")},
@@ -152,27 +209,38 @@ const QHash<QString, QString> &symbolMap()
     return m;
 }
 
-const QHash<QString, QString> &uprightFunctions()
+bool isBinaryOrRelCmd(const QString &cmd)
 {
-    static const QHash<QString, QString> f = {
-        {QStringLiteral("sin"), QStringLiteral("sin")},   {QStringLiteral("cos"), QStringLiteral("cos")},
-        {QStringLiteral("tan"), QStringLiteral("tan")},   {QStringLiteral("cot"), QStringLiteral("cot")},
-        {QStringLiteral("sec"), QStringLiteral("sec")},   {QStringLiteral("csc"), QStringLiteral("csc")},
-        {QStringLiteral("arcsin"), QStringLiteral("arcsin")}, {QStringLiteral("arccos"), QStringLiteral("arccos")},
-        {QStringLiteral("arctan"), QStringLiteral("arctan")}, {QStringLiteral("sinh"), QStringLiteral("sinh")},
-        {QStringLiteral("cosh"), QStringLiteral("cosh")}, {QStringLiteral("tanh"), QStringLiteral("tanh")},
-        {QStringLiteral("log"), QStringLiteral("log")},   {QStringLiteral("ln"), QStringLiteral("ln")},
-        {QStringLiteral("exp"), QStringLiteral("exp")},   {QStringLiteral("det"), QStringLiteral("det")},
-        {QStringLiteral("lim"), QStringLiteral("lim")},   {QStringLiteral("max"), QStringLiteral("max")},
-        {QStringLiteral("min"), QStringLiteral("min")},   {QStringLiteral("sup"), QStringLiteral("sup")},
-        {QStringLiteral("inf"), QStringLiteral("inf")},   {QStringLiteral("arg"), QStringLiteral("arg")},
-        {QStringLiteral("deg"), QStringLiteral("deg")},   {QStringLiteral("gcd"), QStringLiteral("gcd")},
-        {QStringLiteral("mod"), QStringLiteral("mod")},   {QStringLiteral("bmod"), QStringLiteral("mod")},
-        {QStringLiteral("pmod"), QStringLiteral("mod")},  {QStringLiteral("ker"), QStringLiteral("ker")},
-        {QStringLiteral("dim"), QStringLiteral("dim")},   {QStringLiteral("rank"), QStringLiteral("rank")},
-        {QStringLiteral("tr"), QStringLiteral("tr")},     {QStringLiteral("Pr"), QStringLiteral("Pr")},
+    static const QSet<QString> s = {
+        QStringLiteral("pm"), QStringLiteral("mp"), QStringLiteral("times"), QStringLiteral("cdot"),
+        QStringLiteral("div"), QStringLiteral("ast"), QStringLiteral("star"), QStringLiteral("circ"),
+        QStringLiteral("oplus"), QStringLiteral("otimes"), QStringLiteral("le"), QStringLiteral("leq"),
+        QStringLiteral("ge"), QStringLiteral("geq"), QStringLiteral("ne"), QStringLiteral("neq"),
+        QStringLiteral("approx"), QStringLiteral("equiv"), QStringLiteral("sim"), QStringLiteral("simeq"),
+        QStringLiteral("cong"), QStringLiteral("propto"), QStringLiteral("ll"), QStringLiteral("gg"),
+        QStringLiteral("land"), QStringLiteral("lor"), QStringLiteral("in"), QStringLiteral("notin"),
+        QStringLiteral("ni"), QStringLiteral("subset"), QStringLiteral("subseteq"), QStringLiteral("supset"),
+        QStringLiteral("supseteq"), QStringLiteral("cup"), QStringLiteral("cap"), QStringLiteral("to"),
+        QStringLiteral("rightarrow"), QStringLiteral("leftarrow"), QStringLiteral("leftrightarrow"),
+        QStringLiteral("Rightarrow"), QStringLiteral("Leftarrow"), QStringLiteral("Leftrightarrow"),
+        QStringLiteral("implies"), QStringLiteral("iff"), QStringLiteral("mapsto"), QStringLiteral("mid"),
     };
-    return f;
+    return s.contains(cmd);
+}
+
+bool isUprightFunction(const QString &cmd)
+{
+    static const QSet<QString> s = {
+        QStringLiteral("sin"), QStringLiteral("cos"), QStringLiteral("tan"), QStringLiteral("cot"),
+        QStringLiteral("sec"), QStringLiteral("csc"), QStringLiteral("arcsin"), QStringLiteral("arccos"),
+        QStringLiteral("arctan"), QStringLiteral("sinh"), QStringLiteral("cosh"), QStringLiteral("tanh"),
+        QStringLiteral("log"), QStringLiteral("ln"), QStringLiteral("exp"), QStringLiteral("det"),
+        QStringLiteral("lim"), QStringLiteral("max"), QStringLiteral("min"), QStringLiteral("sup"),
+        QStringLiteral("inf"), QStringLiteral("arg"), QStringLiteral("deg"), QStringLiteral("gcd"),
+        QStringLiteral("mod"), QStringLiteral("bmod"), QStringLiteral("pmod"), QStringLiteral("ker"),
+        QStringLiteral("dim"), QStringLiteral("rank"), QStringLiteral("tr"), QStringLiteral("Pr"),
+    };
+    return s.contains(cmd);
 }
 
 QString blackboardChar(QChar c)
@@ -185,59 +253,599 @@ QString blackboardChar(QChar c)
     case 'Q': return QStringLiteral("\u211A");
     case 'R': return QStringLiteral("\u211D");
     case 'Z': return QStringLiteral("\u2124");
-    default:  return QString(c).toHtmlEscaped();
+    default:  return QString(c);
     }
 }
 
-QString toUnicodeSup(const QString &plain)
-{
-    QString out;
-    out.reserve(plain.size());
-    for (const QChar c : plain) {
-        switch (c.unicode()) {
-        case '0': out += u'\u2070'; break;
-        case '1': out += u'\u00B9'; break;
-        case '2': out += u'\u00B2'; break;
-        case '3': out += u'\u00B3'; break;
-        case '4': out += u'\u2074'; break;
-        case '5': out += u'\u2075'; break;
-        case '6': out += u'\u2076'; break;
-        case '7': out += u'\u2077'; break;
-        case '8': out += u'\u2078'; break;
-        case '9': out += u'\u2079'; break;
-        case '+': out += u'\u207A'; break;
-        case '-': case 0x2212: out += u'\u207B'; break;
-        case '=': out += u'\u207C'; break;
-        case '(': out += u'\u207D'; break;
-        case ')': out += u'\u207E'; break;
-        case 'n': out += u'\u207F'; break;
-        case 'i': out += u'\u2071'; break;
-        default: return {};
+// ============================================================ TeX Layout Boxes
+enum class OpKind { Normal, BigStacked, BigIntegral };
+
+struct Box {
+    qreal width = 0;
+    qreal ascent = 0;   // height above baseline
+    qreal descent = 0;  // depth below baseline (positive downwards)
+    qreal italicCorr = 0;
+    OpKind opKind = OpKind::Normal;
+
+    virtual ~Box() = default;
+    // Draw with baseline at y, left edge at x.
+    virtual void draw(QPainter &p, qreal x, qreal y) const = 0;
+};
+
+using BoxPtr = std::unique_ptr<Box>;
+
+struct SpaceBox final : Box {
+    explicit SpaceBox(qreal w) { width = w; }
+    void draw(QPainter &, qreal, qreal) const override {}
+};
+
+struct GlyphBox final : Box {
+    QString text;
+    QFont font;
+    qreal yOffset = 0;
+    qreal leftPad = 0;
+
+    GlyphBox(const QString &t, const QFont &f, OpKind kind = OpKind::Normal, qreal vShift = 0)
+        : text(t), font(f), yOffset(vShift)
+    {
+        opKind = kind;
+        const QFontMetricsF fm(font);
+        const QRectF tight = fm.tightBoundingRect(text);
+        const qreal adv = fm.horizontalAdvance(text);
+        leftPad = tight.left() < -0.5 ? -tight.left() * 0.5 : 0.0;
+        width = leftPad + adv;
+        ascent = qMax(0.0, -tight.top() - yOffset);
+        descent = qMax(0.0, tight.bottom() + yOffset);
+        if (ascent < 0.5 && descent < 0.5)
+            ascent = fm.xHeight();
+        if (font.italic())
+            italicCorr = qMax(0.0, tight.right() - adv);
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        p.setFont(font);
+        p.drawText(QPointF(x + leftPad, y + yOffset), text);
+    }
+};
+
+struct RowBox final : Box {
+    std::vector<BoxPtr> items;
+
+    void add(BoxPtr b)
+    {
+        if (!b)
+            return;
+        width += b->width;
+        ascent = qMax(ascent, b->ascent);
+        descent = qMax(descent, b->descent);
+        items.push_back(std::move(b));
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        qreal cx = x;
+        for (const auto &b : items) {
+            b->draw(p, cx, y);
+            cx += b->width;
         }
     }
-    return out;
-}
+};
 
-class Parser
+struct ScriptBox final : Box {
+    BoxPtr base;
+    BoxPtr sub;
+    BoxPtr sup;
+    qreal baseX = 0;
+    qreal subX = 0, subY = 0;
+    qreal supX = 0, supY = 0;
+
+    ScriptBox(BoxPtr b, BoxPtr sb, BoxPtr sp, qreal fontSize)
+        : base(std::move(b)), sub(std::move(sb)), sup(std::move(sp))
+    {
+        if (!base)
+            return;
+
+        if (base->opKind == OpKind::BigStacked) {
+            // Center upper limit directly above operator, lower limit directly below
+            const qreal gap = qMax(1.8, fontSize * 0.14);
+            const qreal totalW = qMax(base->width, qMax(sub ? sub->width : 0.0, sup ? sup->width : 0.0));
+            baseX = (totalW - base->width) * 0.5;
+            ascent = base->ascent;
+            descent = base->descent;
+            if (sup) {
+                supX = (totalW - sup->width) * 0.5;
+                // sup baseline is placed so sup's bottom sits `gap` above base's top
+                supY = -(base->ascent + gap + sup->descent);
+                ascent = qMax(ascent, -supY + sup->ascent);
+            }
+            if (sub) {
+                subX = (totalW - sub->width) * 0.5;
+                // sub baseline is placed so sub's top sits `gap` below base's bottom
+                subY = base->descent + gap + sub->ascent;
+                descent = qMax(descent, subY + sub->descent);
+            }
+            width = totalW + fontSize * 0.14;
+            return;
+        }
+
+        if (base->opKind == OpKind::BigIntegral) {
+            // Classic TeX integral limits: upper tucked top-right, lower tucked bottom-right
+            baseX = 0;
+            ascent = base->ascent;
+            descent = base->descent;
+            qreal maxRight = base->width;
+            const qreal supShiftX = base->width + fontSize * 0.12;
+            const qreal subShiftX = qMax(base->width * 0.72, base->width - fontSize * 0.10);
+            if (sup) {
+                supX = supShiftX;
+                supY = -(base->ascent - sup->ascent * 0.35);
+                ascent = qMax(ascent, -supY + sup->ascent);
+                maxRight = qMax(maxRight, supX + sup->width);
+            }
+            if (sub) {
+                subX = subShiftX;
+                subY = base->descent + sub->ascent * 0.45;
+                descent = qMax(descent, subY + sub->descent);
+                maxRight = qMax(maxRight, subX + sub->width);
+            }
+            width = maxRight + fontSize * 0.12;
+            return;
+        }
+
+        // Standard base with stacked sub/sup at the same X coordinate
+        baseX = 0;
+        const qreal xSub = base->width + fontSize * 0.02;
+        const qreal xSup = base->width + base->italicCorr * 0.65 + fontSize * 0.04;
+        ascent = base->ascent;
+        descent = base->descent;
+        qreal maxRight = base->width;
+
+        if (sup) {
+            supX = xSup;
+            // Anchor superscript near top of base (at least 0.42*fontSize above baseline)
+            const qreal targetBottom = qMax(fontSize * 0.40, base->ascent - fontSize * 0.28);
+            supY = -(targetBottom + sup->descent);
+            ascent = qMax(ascent, -supY + sup->ascent);
+            maxRight = qMax(maxRight, supX + sup->width);
+        }
+        if (sub) {
+            subX = xSub;
+            const qreal targetTop = qMax(fontSize * 0.14, base->descent + fontSize * 0.08);
+            subY = targetTop + sub->ascent * 0.65;
+            // Ensure vertical separation when both sub and sup exist
+            if (sup) {
+                const qreal supBottom = supY + sup->descent;
+                const qreal subTop = subY - sub->ascent;
+                const qreal minGap = qMax(1.5, fontSize * 0.12);
+                if (subTop - supBottom < minGap) {
+                    const qreal push = (minGap - (subTop - supBottom)) * 0.5;
+                    supY -= push;
+                    subY += push;
+                    ascent = qMax(ascent, -supY + sup->ascent);
+                }
+            }
+            descent = qMax(descent, subY + sub->descent);
+            maxRight = qMax(maxRight, subX + sub->width);
+        }
+        width = maxRight + fontSize * 0.04;
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        if (base)
+            base->draw(p, x + baseX, y);
+        if (sup)
+            sup->draw(p, x + supX, y + supY);
+        if (sub)
+            sub->draw(p, x + subX, y + subY);
+    }
+};
+
+struct FracBox final : Box {
+    BoxPtr num;
+    BoxPtr den;
+    qreal axis = 0;
+    qreal ruleH = 1.1;
+    qreal padX = 3.0;
+    qreal numY = 0;
+    qreal denY = 0;
+
+    FracBox(BoxPtr n, BoxPtr d, qreal fontSize)
+        : num(std::move(n)), den(std::move(d))
+    {
+        axis = fontSize * 0.34;
+        ruleH = qMax(0.9, fontSize * 0.068);
+        padX = qMax(2.5, fontSize * 0.20);
+        const qreal gap = qMax(2.2, fontSize * 0.18);
+        const qreal innerW = qMax(num ? num->width : 0.0, den ? den->width : 0.0);
+        width = innerW + padX * 2.0 + 2.0;
+
+        const qreal numAsc = num ? num->ascent : 0.0;
+        const qreal numDes = num ? num->descent : 0.0;
+        const qreal denAsc = den ? den->ascent : 0.0;
+        const qreal denDes = den ? den->descent : 0.0;
+
+        numY = -(axis + ruleH * 0.5 + gap + numDes);
+        denY = -(axis - ruleH * 0.5 - gap - denAsc);
+        ascent = -numY + numAsc;
+        descent = qMax(0.0, denY + denDes);
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        const qreal barX = x + 1.0;
+        const qreal barW = width - 2.0;
+        if (num)
+            num->draw(p, barX + (barW - num->width) * 0.5, y + numY);
+        if (den)
+            den->draw(p, barX + (barW - den->width) * 0.5, y + denY);
+
+        p.save();
+        p.fillRect(QRectF(barX, y - axis - ruleH * 0.5, barW, ruleH), p.pen().color());
+        p.restore();
+    }
+};
+
+struct SqrtBox final : Box {
+    BoxPtr index;
+    BoxPtr body;
+    qreal ruleH = 1.1;
+    qreal hookW = 8.0;
+    qreal topGap = 2.5;
+    qreal bodyX = 0;
+    qreal idxX = 0, idxY = 0;
+
+    SqrtBox(BoxPtr idx, BoxPtr b, qreal fontSize)
+        : index(std::move(idx)), body(std::move(b))
+    {
+        ruleH = qMax(0.95, fontSize * 0.072);
+        topGap = qMax(2.8, fontSize * 0.23);
+        const qreal bodyAsc = body ? body->ascent : fontSize * 0.7;
+        const qreal bodyDes = body ? body->descent : 0.0;
+        const qreal totalH = bodyAsc + bodyDes + topGap;
+        hookW = qMax(fontSize * 0.65, totalH * 0.42);
+
+        qreal leftExtra = 0.0;
+        if (index) {
+            leftExtra = qMax(0.0, index->width - hookW * 0.42);
+            idxX = leftExtra + hookW * 0.42 - index->width;
+            idxY = -(bodyAsc * 0.48 + index->descent);
+        }
+
+        bodyX = leftExtra + hookW + fontSize * 0.12;
+        const qreal rightPad = fontSize * 0.14;
+        width = bodyX + (body ? body->width : 0.0) + rightPad;
+        ascent = bodyAsc + topGap + ruleH;
+        if (index)
+            ascent = qMax(ascent, -idxY + index->ascent);
+        descent = bodyDes + 1.0;
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        const qreal topY = y - (body ? body->ascent : 8.0) - topGap;
+        const qreal botY = y + (body ? body->descent : 0.0) + 0.5;
+        const qreal leftX = x + bodyX - hookW - 1.0;
+        const qreal midY = topY + (botY - topY) * 0.56;
+
+        QPainterPath path;
+        path.moveTo(leftX, midY + 1.5);
+        path.lineTo(leftX + hookW * 0.24, midY);
+        path.lineTo(leftX + hookW * 0.52, botY);
+        path.lineTo(x + bodyX - 1.0, topY);
+        path.lineTo(x + width - 1.0, topY);
+
+        p.save();
+        QPen pen(p.pen().color(), ruleH, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(path);
+        p.restore();
+
+        if (index)
+            index->draw(p, x + idxX, y + idxY);
+        if (body)
+            body->draw(p, x + bodyX, y);
+    }
+};
+
+struct AccentBox final : Box {
+    enum Kind { Overline, Underline, Hat, Vec, Tilde, Dot, Ddot };
+    BoxPtr body;
+    Kind kind;
+    qreal fontSize;
+
+    AccentBox(BoxPtr b, Kind k, qreal fs)
+        : body(std::move(b)), kind(k), fontSize(fs)
+    {
+        width = body ? body->width : 0.0;
+        ascent = body ? body->ascent : 0.0;
+        descent = body ? body->descent : 0.0;
+        if (kind == Underline)
+            descent += qMax(2.5, fs * 0.22);
+        else
+            ascent += qMax(3.2, fs * 0.30);
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        if (body)
+            body->draw(p, x, y);
+        const qreal lw = qMax(0.9, fontSize * 0.07);
+        const qreal topY = y - (body ? body->ascent : 0.0) - qMax(2.0, fontSize * 0.16);
+        p.save();
+        p.setPen(QPen(p.pen().color(), lw, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        switch (kind) {
+        case Overline:
+            p.drawLine(QPointF(x, topY), QPointF(x + width, topY));
+            break;
+        case Underline: {
+            const qreal by = y + (body ? body->descent : 0.0) + qMax(1.8, fontSize * 0.14);
+            p.drawLine(QPointF(x, by), QPointF(x + width, by));
+            break;
+        }
+        case Hat: {
+            const qreal cx = x + width * 0.5;
+            const qreal hw = qMin(width * 0.45, fontSize * 0.28);
+            const qreal hh = fontSize * 0.18;
+            p.drawLine(QPointF(cx - hw, topY), QPointF(cx, topY - hh));
+            p.drawLine(QPointF(cx, topY - hh), QPointF(cx + hw, topY));
+            break;
+        }
+        case Vec: {
+            const qreal x0 = x + 1.0;
+            const qreal x1 = x + width - 1.0;
+            const qreal ah = fontSize * 0.16;
+            p.drawLine(QPointF(x0, topY), QPointF(x1, topY));
+            p.drawLine(QPointF(x1 - ah, topY - ah * 0.7), QPointF(x1, topY));
+            p.drawLine(QPointF(x1 - ah, topY + ah * 0.7), QPointF(x1, topY));
+            break;
+        }
+        case Tilde: {
+            const qreal cx = x + width * 0.5;
+            const qreal hw = qMin(width * 0.45, fontSize * 0.30);
+            const qreal hh = fontSize * 0.14;
+            QPainterPath tp;
+            tp.moveTo(cx - hw, topY);
+            tp.cubicTo(cx - hw * 0.4, topY - hh * 1.4, cx + hw * 0.4, topY + hh * 1.4, cx + hw, topY);
+            p.drawPath(tp);
+            break;
+        }
+        case Dot:
+        case Ddot: {
+            p.setBrush(p.pen().color());
+            p.setPen(Qt::NoPen);
+            const qreal r = qMax(1.0, fontSize * 0.08);
+            const qreal cx = x + width * 0.5;
+            if (kind == Dot) {
+                p.drawEllipse(QPointF(cx, topY - r), r, r);
+            } else {
+                const qreal dx = r * 2.1;
+                p.drawEllipse(QPointF(cx - dx, topY - r), r, r);
+                p.drawEllipse(QPointF(cx + dx, topY - r), r, r);
+            }
+            break;
+        }
+        }
+        p.restore();
+    }
+};
+
+struct DelimBox final : Box {
+    QString leftDelim;
+    QString rightDelim;
+    BoxPtr body;
+    qreal fontSize;
+    qreal leftW = 0;
+    qreal rightW = 0;
+
+    static qreal delimWidth(const QString &d, qreal totalH, qreal fs)
+    {
+        if (d.isEmpty() || d == QLatin1String("."))
+            return 0.0;
+        if (d == QLatin1String("|"))
+            return qMax(4.0, fs * 0.32);
+        if (d == QLatin1String("||") || d == QStringLiteral("\u2016"))
+            return qMax(6.0, fs * 0.45);
+        return qMax(fs * 0.38, qMin(totalH * 0.24, fs * 0.72));
+    }
+
+    static void drawDelim(QPainter &p, const QString &d, qreal x, qreal topY, qreal botY, qreal w, qreal fs)
+    {
+        if (d.isEmpty() || d == QLatin1String("."))
+            return;
+        const qreal lw = qMax(1.0, fs * 0.08);
+        const qreal midY = (topY + botY) * 0.5;
+        p.save();
+        p.setPen(QPen(p.pen().color(), lw, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+
+        if (d == QLatin1String("(")) {
+            QPainterPath path;
+            path.moveTo(x + w * 0.82, topY);
+            path.quadTo(x + w * 0.08, midY, x + w * 0.82, botY);
+            p.drawPath(path);
+        } else if (d == QLatin1String(")")) {
+            QPainterPath path;
+            path.moveTo(x + w * 0.18, topY);
+            path.quadTo(x + w * 0.92, midY, x + w * 0.18, botY);
+            p.drawPath(path);
+        } else if (d == QLatin1String("[")) {
+            p.drawLine(QPointF(x + w * 0.8, topY), QPointF(x + w * 0.25, topY));
+            p.drawLine(QPointF(x + w * 0.25, topY), QPointF(x + w * 0.25, botY));
+            p.drawLine(QPointF(x + w * 0.25, botY), QPointF(x + w * 0.8, botY));
+        } else if (d == QLatin1String("]")) {
+            p.drawLine(QPointF(x + w * 0.2, topY), QPointF(x + w * 0.75, topY));
+            p.drawLine(QPointF(x + w * 0.75, topY), QPointF(x + w * 0.75, botY));
+            p.drawLine(QPointF(x + w * 0.75, botY), QPointF(x + w * 0.2, botY));
+        } else if (d == QLatin1String("{")) {
+            const qreal cx = x + w * 0.55;
+            QPainterPath path;
+            path.moveTo(x + w * 0.85, topY);
+            path.quadTo(cx, topY, cx, topY + (midY - topY) * 0.4);
+            path.lineTo(cx, midY - (midY - topY) * 0.2);
+            path.quadTo(cx, midY, x + w * 0.15, midY);
+            path.quadTo(cx, midY, cx, midY + (botY - midY) * 0.2);
+            path.lineTo(cx, botY - (botY - midY) * 0.4);
+            path.quadTo(cx, botY, x + w * 0.85, botY);
+            p.drawPath(path);
+        } else if (d == QLatin1String("}")) {
+            const qreal cx = x + w * 0.45;
+            QPainterPath path;
+            path.moveTo(x + w * 0.15, topY);
+            path.quadTo(cx, topY, cx, topY + (midY - topY) * 0.4);
+            path.lineTo(cx, midY - (midY - topY) * 0.2);
+            path.quadTo(cx, midY, x + w * 0.85, midY);
+            path.quadTo(cx, midY, cx, midY + (botY - midY) * 0.2);
+            path.lineTo(cx, botY - (botY - midY) * 0.4);
+            path.quadTo(cx, botY, x + w * 0.15, botY);
+            p.drawPath(path);
+        } else if (d == QLatin1String("|")) {
+            p.drawLine(QPointF(x + w * 0.5, topY), QPointF(x + w * 0.5, botY));
+        } else if (d == QLatin1String("||") || d == QStringLiteral("\u2016")) {
+            p.drawLine(QPointF(x + w * 0.32, topY), QPointF(x + w * 0.32, botY));
+            p.drawLine(QPointF(x + w * 0.68, topY), QPointF(x + w * 0.68, botY));
+        } else {
+            QFont f = makeMathFont(fs * 1.15);
+            p.setFont(f);
+            p.drawText(QRectF(x, topY, w, botY - topY), Qt::AlignCenter, d);
+        }
+        p.restore();
+    }
+
+    DelimBox(const QString &l, const QString &r, BoxPtr b, qreal fs)
+        : leftDelim(l), rightDelim(r), body(std::move(b)), fontSize(fs)
+    {
+        const qreal bAsc = body ? body->ascent : fs * 0.7;
+        const qreal bDes = body ? body->descent : fs * 0.2;
+        const qreal totalH = bAsc + bDes + 2.0;
+        leftW = delimWidth(leftDelim, totalH, fs);
+        rightW = delimWidth(rightDelim, totalH, fs);
+        width = leftW + (body ? body->width : 0.0) + rightW;
+        ascent = bAsc + 1.5;
+        descent = bDes + 1.5;
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        const qreal topY = y - ascent + 1.0;
+        const qreal botY = y + descent - 1.0;
+        drawDelim(p, leftDelim, x, topY, botY, leftW, fontSize);
+        if (body)
+            body->draw(p, x + leftW, y);
+        drawDelim(p, rightDelim, x + width - rightW, topY, botY, rightW, fontSize);
+    }
+};
+
+struct MatrixBox final : Box {
+    std::vector<std::vector<BoxPtr>> rows;
+    std::vector<qreal> colWidths;
+    std::vector<qreal> rowAscents;
+    std::vector<qreal> rowDescents;
+    qreal colGap = 10.0;
+    qreal rowGap = 5.0;
+    qreal totalH = 0;
+    qreal axis = 0;
+    bool leftAlign = false;
+
+    MatrixBox(std::vector<std::vector<BoxPtr>> r, qreal fs, bool left = false)
+        : rows(std::move(r)), colGap(fs * 0.9), rowGap(fs * 0.4), axis(fs * 0.34), leftAlign(left)
+    {
+        size_t maxCols = 0;
+        for (const auto &row : rows)
+            maxCols = qMax(maxCols, row.size());
+        colWidths.assign(maxCols, 0.0);
+        rowAscents.assign(rows.size(), fs * 0.6);
+        rowDescents.assign(rows.size(), fs * 0.2);
+
+        for (size_t ri = 0; ri < rows.size(); ++ri) {
+            for (size_t ci = 0; ci < rows[ri].size(); ++ci) {
+                if (const auto &cell = rows[ri][ci]) {
+                    colWidths[ci] = qMax(colWidths[ci], cell->width);
+                    rowAscents[ri] = qMax(rowAscents[ri], cell->ascent);
+                    rowDescents[ri] = qMax(rowDescents[ri], cell->descent);
+                }
+            }
+        }
+
+        for (size_t ci = 0; ci < colWidths.size(); ++ci) {
+            width += colWidths[ci];
+            if (ci + 1 < colWidths.size())
+                width += colGap;
+        }
+        for (size_t ri = 0; ri < rows.size(); ++ri) {
+            totalH += rowAscents[ri] + rowDescents[ri];
+            if (ri + 1 < rows.size())
+                totalH += rowGap;
+        }
+        width += 4.0;
+        ascent = totalH * 0.5 + axis;
+        descent = qMax(0.0, totalH * 0.5 - axis);
+    }
+
+    void draw(QPainter &p, qreal x, qreal y) const override
+    {
+        qreal cy = y - ascent;
+        for (size_t ri = 0; ri < rows.size(); ++ri) {
+            const qreal baseY = cy + rowAscents[ri];
+            qreal cx = x + 2.0;
+            for (size_t ci = 0; ci < rows[ri].size(); ++ci) {
+                if (const auto &cell = rows[ri][ci]) {
+                    const qreal dx = leftAlign ? 0.0 : (colWidths[ci] - cell->width) * 0.5;
+                    cell->draw(p, cx + dx, baseY);
+                }
+                cx += colWidths[ci] + colGap;
+            }
+            cy += rowAscents[ri] + rowDescents[ri] + rowGap;
+        }
+    }
+};
+
+// ============================================================ LaTeX Parser
+struct StyleCtx {
+    double pt = 11.0;
+    bool display = false;
+    bool upright = false;
+    bool bold = false;
+    QString textFamily;
+
+    StyleCtx scriptStyle() const
+    {
+        StyleCtx c = *this;
+        c.display = false;
+        c.pt = qMax(6.0, pt * 0.68);
+        return c;
+    }
+
+    StyleCtx fracStyle() const
+    {
+        StyleCtx c = *this;
+        c.display = false;
+        c.pt = qMax(6.5, pt * (display ? 0.90 : 0.78));
+        return c;
+    }
+};
+
+class MathParser
 {
 public:
-    Parser(const QString &src, bool display, const RenderOptions &opt)
-        : s(src), n(src.size()), display(display), opt(opt)
+    MathParser(const QString &src, const StyleCtx &rootStyle)
+        : s(src), n(src.size()), root(rootStyle)
     {
     }
 
-    QString parseAll()
+    BoxPtr parse()
     {
-        return parseSequence(false);
+        return parseSequence(root, QString());
     }
 
 private:
     const QString &s;
     qsizetype n = 0;
     qsizetype i = 0;
-    bool display = false;
-    int scriptDepth = 0;
-    const RenderOptions &opt;
+    StyleCtx root;
 
     void skipSpaces()
     {
@@ -245,51 +853,37 @@ private:
             ++i;
     }
 
-    // Parse a single argument (either `{...}` group or single token).
-    QString parseArg(bool upright = false)
-    {
-        skipSpaces();
-        if (i >= n)
-            return {};
-        if (s[i] == u'{') {
-            ++i;
-            return parseSequence(true, upright);
-        }
-        return parseAtom(upright);
-    }
-
-    // Parse raw text inside `{...}` without math italicizing (for \text, \mathrm).
-    QString parseRawGroup()
+    QString readRawGroup()
     {
         skipSpaces();
         if (i >= n)
             return {};
         if (s[i] != u'{')
-            return QString(s[i++]).toHtmlEscaped();
+            return QString(s[i++]);
         ++i;
         int depth = 1;
         QString out;
         while (i < n && depth > 0) {
-            const QChar ch = s[i++];
-            if (ch == u'{') {
+            const QChar c = s[i++];
+            if (c == u'{') {
                 ++depth;
-                out += ch;
-            } else if (ch == u'}') {
+                out += c;
+            } else if (c == u'}') {
                 --depth;
                 if (depth > 0)
-                    out += ch;
+                    out += c;
             } else {
-                out += ch;
+                out += c;
             }
         }
-        return out.toHtmlEscaped();
+        return out;
     }
 
-    QString parseBracketOpt()
+    BoxPtr parseBracketOpt(const StyleCtx &ctx)
     {
         skipSpaces();
         if (i >= n || s[i] != u'[')
-            return {};
+            return nullptr;
         ++i;
         QString inner;
         int depth = 0;
@@ -304,130 +898,280 @@ private:
                 --depth;
             inner += s[i++];
         }
-        Parser sub(inner, false, opt);
-        return sub.parseAll();
+        MathParser sub(inner, ctx);
+        return sub.parse();
     }
 
-    bool isBigOp(const QString &cmd) const
+    QString readDelimiterToken()
     {
-        return cmd == QLatin1String("sum") || cmd == QLatin1String("prod") || cmd == QLatin1String("int") ||
-               cmd == QLatin1String("iint") || cmd == QLatin1String("iiint") || cmd == QLatin1String("oint") ||
-               cmd == QLatin1String("bigcup") || cmd == QLatin1String("bigcap") || cmd == QLatin1String("lim");
+        skipSpaces();
+        if (i >= n)
+            return {};
+        if (s[i] == u'\\') {
+            ++i;
+            if (i >= n)
+                return {};
+            if (!s[i].isLetter()) {
+                const QChar c = s[i++];
+                if (c == u'|')
+                    return QStringLiteral("||");
+                return QString(c);
+            }
+            const qsizetype st = i;
+            while (i < n && s[i].isLetter())
+                ++i;
+            const QString cmd = s.mid(st, i - st);
+            return symbolMap().value(cmd, cmd);
+        }
+        return QString(s[i++]);
     }
 
-    QString parseSequence(bool stopAtBrace, bool upright = false)
+    bool peekCommand(const QString &name) const
     {
-        QString out;
+        qsizetype p = i;
+        while (p < n && s[p].isSpace())
+            ++p;
+        if (p >= n || s[p] != u'\\')
+            return false;
+        ++p;
+        if (p + name.size() > n)
+            return false;
+        if (QStringView(s).mid(p, name.size()) != name)
+            return false;
+        const qsizetype after = p + name.size();
+        return after >= n || !s[after].isLetter();
+    }
+
+    BoxPtr parseArg(const StyleCtx &ctx)
+    {
+        skipSpaces();
+        if (i >= n)
+            return std::make_unique<SpaceBox>(0);
+        if (s[i] == u'{') {
+            ++i;
+            return parseSequence(ctx, QStringLiteral("}"));
+        }
+        bool dummyExpect = true;
+        return parseAtom(ctx, dummyExpect);
+    }
+
+    BoxPtr parseSequence(const StyleCtx &ctx, const QString &stopToken)
+    {
+        auto row = std::make_unique<RowBox>();
+        bool expectOperand = true;
+
         while (i < n) {
-            const QChar ch = s[i];
-            if (stopAtBrace && ch == u'}') {
+            skipSpaces();
+            if (i >= n)
+                break;
+
+            if (stopToken == QLatin1String("}") && s[i] == u'}') {
                 ++i;
                 break;
             }
-            if (ch.isSpace()) {
-                ++i;
-                continue;
+            if (stopToken == QLatin1String("\\right") && peekCommand(QStringLiteral("right"))) {
+                break;
+            }
+            if (stopToken == QLatin1String("cell")) {
+                if (s[i] == u'&')
+                    break;
+                if (i + 1 < n && s[i] == u'\\' && s[i + 1] == u'\\')
+                    break;
+                if (peekCommand(QStringLiteral("end")))
+                    break;
             }
 
-            QString atom = parseAtom(upright);
+            const bool wasExpecting = expectOperand;
+            BoxPtr atom = parseAtom(ctx, expectOperand);
+            if (!atom)
+                continue;
 
-            // Collect trailing subscripts/superscripts attached to this atom
-            QString subHtml, supHtml, supRaw;
+            // Attach trailing subscripts / superscripts to this atom
+            BoxPtr sub, sup;
             while (true) {
                 skipSpaces();
                 if (i < n && s[i] == u'_') {
                     ++i;
-                    ++scriptDepth;
-                    subHtml = parseArg(upright);
-                    --scriptDepth;
+                    sub = parseArg(ctx.scriptStyle());
                 } else if (i < n && s[i] == u'^') {
                     ++i;
-                    const qsizetype rawStart = i;
-                    ++scriptDepth;
-                    supHtml = parseArg(upright);
-                    --scriptDepth;
-                    supRaw = s.mid(rawStart, i - rawStart).trimmed();
-                    if (supRaw.startsWith(u'{') && supRaw.endsWith(u'}') && supRaw.size() >= 2)
-                        supRaw = supRaw.mid(1, supRaw.size() - 2).trimmed();
+                    sup = parseArg(ctx.scriptStyle());
+                } else if (peekCommand(QStringLiteral("limits")) || peekCommand(QStringLiteral("nolimits"))) {
+                    // Consume optional \limits / \nolimits hint
+                    ++i;
+                    while (i < n && s[i].isLetter())
+                        ++i;
                 } else {
                     break;
                 }
             }
 
-            if (!subHtml.isEmpty() || !supHtml.isEmpty()) {
-                out += atom;
-                if (!subHtml.isEmpty())
-                    out += QStringLiteral("<sub>") + subHtml + QStringLiteral("</sub>");
-                if (!supHtml.isEmpty()) {
-                    if (scriptDepth > 0) {
-                        const QString uni = toUnicodeSup(supRaw);
-                        out += uni.isEmpty() ? (QStringLiteral("<sup>") + supHtml + QStringLiteral("</sup>")) : uni;
-                    } else {
-                        out += QStringLiteral("<sup>") + supHtml + QStringLiteral("</sup>");
-                    }
-                }
+            if (sub || sup) {
+                const bool bigOp = (atom->opKind != OpKind::Normal);
+                row->add(std::make_unique<ScriptBox>(std::move(atom), std::move(sub), std::move(sup), ctx.pt));
+                if (bigOp)
+                    expectOperand = true;
             } else {
-                out += atom;
+                Q_UNUSED(wasExpecting);
+                row->add(std::move(atom));
             }
         }
-        return out;
+        return row;
     }
 
-    QString parseAtom(bool upright)
+    BoxPtr makePaddedOperator(const QString &sym, const StyleCtx &ctx, qreal pad)
+    {
+        auto row = std::make_unique<RowBox>();
+        if (pad > 0)
+            row->add(std::make_unique<SpaceBox>(pad));
+        row->add(std::make_unique<GlyphBox>(sym, makeMathFont(ctx.pt, false, ctx.bold)));
+        if (pad > 0)
+            row->add(std::make_unique<SpaceBox>(pad));
+        return row;
+    }
+
+    BoxPtr parseEnvironment(const StyleCtx &ctx)
+    {
+        const QString env = readRawGroup().trimmed();
+        std::vector<std::vector<BoxPtr>> rows;
+        std::vector<BoxPtr> curRow;
+
+        while (i < n) {
+            skipSpaces();
+            if (peekCommand(QStringLiteral("end"))) {
+                // consume \end{env}
+                ++i;
+                while (i < n && s[i].isLetter())
+                    ++i;
+                readRawGroup();
+                break;
+            }
+            curRow.push_back(parseSequence(ctx, QStringLiteral("cell")));
+            skipSpaces();
+            if (i < n && s[i] == u'&') {
+                ++i;
+            } else if (i + 1 < n && s[i] == u'\\' && s[i + 1] == u'\\') {
+                i += 2;
+                rows.push_back(std::move(curRow));
+                curRow.clear();
+            }
+        }
+        if (!curRow.empty())
+            rows.push_back(std::move(curRow));
+
+        const bool isCases = (env == QLatin1String("cases"));
+        auto mat = std::make_unique<MatrixBox>(std::move(rows), ctx.pt, isCases);
+
+        if (env == QLatin1String("pmatrix"))
+            return std::make_unique<DelimBox>(QStringLiteral("("), QStringLiteral(")"), std::move(mat), ctx.pt);
+        if (env == QLatin1String("bmatrix"))
+            return std::make_unique<DelimBox>(QStringLiteral("["), QStringLiteral("]"), std::move(mat), ctx.pt);
+        if (env == QLatin1String("Bmatrix"))
+            return std::make_unique<DelimBox>(QStringLiteral("{"), QStringLiteral("}"), std::move(mat), ctx.pt);
+        if (env == QLatin1String("vmatrix"))
+            return std::make_unique<DelimBox>(QStringLiteral("|"), QStringLiteral("|"), std::move(mat), ctx.pt);
+        if (env == QLatin1String("Vmatrix"))
+            return std::make_unique<DelimBox>(QStringLiteral("||"), QStringLiteral("||"), std::move(mat), ctx.pt);
+        if (isCases)
+            return std::make_unique<DelimBox>(QStringLiteral("{"), QString(), std::move(mat), ctx.pt);
+        return mat;
+    }
+
+    BoxPtr parseAtom(const StyleCtx &ctx, bool &expectOperand)
     {
         if (i >= n)
-            return {};
+            return nullptr;
         const QChar ch = s[i];
 
         if (ch == u'{') {
             ++i;
-            return parseSequence(true, upright);
+            expectOperand = false;
+            return parseSequence(ctx, QStringLiteral("}"));
         }
 
         if (ch == u'\\')
-            return parseCommand(upright);
+            return parseCommand(ctx, expectOperand);
 
         ++i;
 
-        // ASCII minus as true mathematical minus sign
-        if (ch == u'-')
-            return QStringLiteral("&thinsp;&minus;&thinsp;");
-        if (ch == u'+' || ch == u'=' || ch == u'<' || ch == u'>')
-            return QStringLiteral("&thinsp;") + QString(ch).toHtmlEscaped() + QStringLiteral("&thinsp;");
-        if (ch == u',')
-            return QStringLiteral(",&thinsp;");
-        if (ch == u'\'')
-            return QStringLiteral("\u2032");
-        if (ch == u'~')
-            return QStringLiteral("&nbsp;");
+        // Unary vs binary +/-
+        if (ch == u'-' || ch == u'+') {
+            const QString sym = (ch == u'-') ? QStringLiteral("\u2212") : QStringLiteral("+");
+            const qreal pad = expectOperand ? 0.0 : ctx.pt * 0.24;
+            expectOperand = true;
+            return makePaddedOperator(sym, ctx, pad);
+        }
+        if (ch == u'=' || ch == u'<' || ch == u'>') {
+            expectOperand = true;
+            return makePaddedOperator(QString(ch), ctx, ctx.pt * 0.30);
+        }
+        if (ch == u',' || ch == u';') {
+            auto row = std::make_unique<RowBox>();
+            row->add(std::make_unique<GlyphBox>(QString(ch), makeMathFont(ctx.pt, false, ctx.bold)));
+            row->add(std::make_unique<SpaceBox>(ctx.pt * 0.22));
+            expectOperand = true;
+            return row;
+        }
+        if (ch == u'(' || ch == u'[') {
+            expectOperand = true;
+            return std::make_unique<GlyphBox>(QString(ch), makeMathFont(ctx.pt, false, ctx.bold));
+        }
+        if (ch == u')' || ch == u']') {
+            expectOperand = false;
+            return std::make_unique<GlyphBox>(QString(ch), makeMathFont(ctx.pt, false, ctx.bold));
+        }
+        if (ch == u'\'') {
+            expectOperand = false;
+            return std::make_unique<GlyphBox>(QStringLiteral("\u2032"), makeMathFont(ctx.pt, false, ctx.bold));
+        }
+        if (ch == u'~') {
+            return std::make_unique<SpaceBox>(ctx.pt * 0.35);
+        }
 
-        if (!upright && ch.isLetter())
-            return QStringLiteral("<i>") + QString(ch).toHtmlEscaped() + QStringLiteral("</i>");
+        // Group consecutive digits for crisp kerning
+        if (ch.isDigit()) {
+            QString num(ch);
+            while (i < n && s[i].isDigit())
+                num += s[i++];
+            expectOperand = false;
+            return std::make_unique<GlyphBox>(num, makeMathFont(ctx.pt, false, ctx.bold));
+        }
 
-        return QString(ch).toHtmlEscaped();
+        const bool italic = !ctx.upright && ch.isLetter();
+        expectOperand = false;
+        return std::make_unique<GlyphBox>(QString(ch), makeMathFont(ctx.pt, italic, ctx.bold));
     }
 
-    QString parseCommand(bool upright)
+    BoxPtr parseCommand(const StyleCtx &ctx, bool &expectOperand)
     {
         ++i; // skip '\'
         if (i >= n)
-            return QStringLiteral("\\");
+            return std::make_unique<GlyphBox>(QStringLiteral("\\"), makeMathFont(ctx.pt));
 
-        // Single non-letter control symbols: \, \; \: \! \{ \} \| \\ \% \_
+        // Control symbols (\, \; \: \! \{ \} \| \\ \% \_)
         if (!s[i].isLetter()) {
             const QChar c = s[i++];
             switch (c.unicode()) {
-            case ',': return QStringLiteral("&thinsp;");
-            case ';': return QStringLiteral("&ensp;");
-            case ':': return QStringLiteral("&thinsp;");
-            case '!': return {};
-            case ' ': return QStringLiteral("&nbsp;");
-            case '\\': return QStringLiteral("<br>");
-            case '|': return QStringLiteral("\u2016");
-            case '{': case '}': case '%': case '_': case '&': case '#': case '$':
-                return QString(c).toHtmlEscaped();
+            case ',': return std::make_unique<SpaceBox>(ctx.pt * 0.18);
+            case ':': return std::make_unique<SpaceBox>(ctx.pt * 0.24);
+            case ';': return std::make_unique<SpaceBox>(ctx.pt * 0.32);
+            case '!': return std::make_unique<SpaceBox>(0.0);
+            case ' ': return std::make_unique<SpaceBox>(ctx.pt * 0.35);
+            case '|':
+                expectOperand = false;
+                return std::make_unique<GlyphBox>(QStringLiteral("\u2016"), makeMathFont(ctx.pt, false, ctx.bold));
+            case '{':
+                expectOperand = true;
+                return std::make_unique<GlyphBox>(QStringLiteral("{"), makeMathFont(ctx.pt, false, ctx.bold));
+            case '}':
+                expectOperand = false;
+                return std::make_unique<GlyphBox>(QStringLiteral("}"), makeMathFont(ctx.pt, false, ctx.bold));
+            case '\\':
+                expectOperand = true;
+                return std::make_unique<SpaceBox>(ctx.pt * 0.8);
             default:
-                return QString(c).toHtmlEscaped();
+                expectOperand = false;
+                return std::make_unique<GlyphBox>(QString(c), makeMathFont(ctx.pt, false, ctx.bold));
             }
         }
 
@@ -437,129 +1181,230 @@ private:
         const QString cmd = s.mid(start, i - start);
 
         if (cmd == QLatin1String("quad"))
-            return QStringLiteral("&emsp;");
+            return std::make_unique<SpaceBox>(ctx.pt * 0.9);
         if (cmd == QLatin1String("qquad"))
-            return QStringLiteral("&emsp;&emsp;");
-        if (cmd == QLatin1String("left") || cmd == QLatin1String("right") ||
-            cmd == QLatin1String("big") || cmd == QLatin1String("Big") ||
-            cmd == QLatin1String("bigg") || cmd == QLatin1String("Bigg")) {
-            skipSpaces();
-            if (i < n && s[i] == u'.') {
+            return std::make_unique<SpaceBox>(ctx.pt * 1.8);
+
+        if (cmd == QLatin1String("begin")) {
+            expectOperand = false;
+            return parseEnvironment(ctx);
+        }
+
+        if (cmd == QLatin1String("left")) {
+            const QString lDelim = readDelimiterToken();
+            BoxPtr inner = parseSequence(ctx, QStringLiteral("\\right"));
+            QString rDelim;
+            if (peekCommand(QStringLiteral("right"))) {
+                skipSpaces();
                 ++i;
-                return {};
+                while (i < n && s[i].isLetter())
+                    ++i;
+                rDelim = readDelimiterToken();
             }
-            return {};
+            expectOperand = false;
+            return std::make_unique<DelimBox>(lDelim, rDelim, std::move(inner), ctx.pt);
+        }
+        if (cmd == QLatin1String("big") || cmd == QLatin1String("Big") ||
+            cmd == QLatin1String("bigg") || cmd == QLatin1String("Bigg")) {
+            return nullptr;
         }
 
         if (cmd == QLatin1String("frac") || cmd == QLatin1String("dfrac") || cmd == QLatin1String("tfrac")) {
-            const bool inlineFrac = !display && cmd != QLatin1String("dfrac");
-            if (inlineFrac)
-                ++scriptDepth;
-            const QString num = parseArg(upright);
-            const QString den = parseArg(upright);
-            if (inlineFrac)
-                --scriptDepth;
-            if (!inlineFrac) {
-                return QStringLiteral(
-                           "<table cellspacing=\"0\" cellpadding=\"0\" "
-                           "style=\"display:inline-table; vertical-align:middle; margin:0px 2px;\">"
-                           "<tr><td align=\"center\" style=\"padding:0px 4px 1px 4px; font-size:%1pt;\">%2</td></tr>"
-                           "<tr><td height=\"1\" bgcolor=\"%3\" style=\"font-size:1px;\"></td></tr>"
-                           "<tr><td align=\"center\" style=\"padding:1px 4px 0px 4px; font-size:%1pt;\">%4</td></tr>"
-                           "</table>")
-                    .arg(opt.basePt * 0.92, 0, 'f', 1)
-                    .arg(num, opt.pal.fg, den);
-            }
-            return QStringLiteral("<sup>") + num + QStringLiteral("</sup>\u2044<sub>") + den + QStringLiteral("</sub>");
+            StyleCtx fc = ctx.fracStyle();
+            if (cmd == QLatin1String("dfrac"))
+                fc.pt = qMax(7.0, ctx.pt * 0.95);
+            else if (cmd == QLatin1String("tfrac"))
+                fc.pt = qMax(6.5, ctx.pt * 0.72);
+            BoxPtr num = parseArg(fc);
+            BoxPtr den = parseArg(fc);
+            expectOperand = false;
+            return std::make_unique<FracBox>(std::move(num), std::move(den), ctx.pt);
         }
 
         if (cmd == QLatin1String("sqrt")) {
-            const QString nth = parseBracketOpt();
-            const QString rad = parseArg(upright);
-            QString prefix = nth.isEmpty() ? QString() : (QStringLiteral("<sup>") + nth + QStringLiteral("</sup>"));
-            return prefix + QStringLiteral("\u221A<span style=\"text-decoration:overline;\">&thinsp;") + rad +
-                   QStringLiteral("&thinsp;</span>");
+            BoxPtr nth = parseBracketOpt(ctx.scriptStyle());
+            BoxPtr body = parseArg(ctx);
+            expectOperand = false;
+            return std::make_unique<SqrtBox>(std::move(nth), std::move(body), ctx.pt);
         }
 
         if (cmd == QLatin1String("mathbf") || cmd == QLatin1String("boldsymbol") || cmd == QLatin1String("bm")) {
-            return QStringLiteral("<b>") + parseArg(true) + QStringLiteral("</b>");
+            StyleCtx bc = ctx;
+            bc.bold = true;
+            bc.upright = (cmd == QLatin1String("mathbf"));
+            expectOperand = false;
+            return parseArg(bc);
         }
         if (cmd == QLatin1String("mathrm") || cmd == QLatin1String("operatorname")) {
-            return QStringLiteral("<span style=\"font-style:normal;\">") + parseArg(true) + QStringLiteral("</span>");
-        }
-        if (cmd == QLatin1String("text") || cmd == QLatin1String("textrm") || cmd == QLatin1String("mbox")) {
-            return QStringLiteral("<span style=\"font-family:'") + opt.bodyFamily +
-                   QStringLiteral("'; font-style:normal;\">") + parseRawGroup() + QStringLiteral("</span>");
+            StyleCtx uc = ctx;
+            uc.upright = true;
+            expectOperand = false;
+            return parseArg(uc);
         }
         if (cmd == QLatin1String("mathit") || cmd == QLatin1String("textit")) {
-            return QStringLiteral("<i>") + parseArg(false) + QStringLiteral("</i>");
+            StyleCtx ic = ctx;
+            ic.upright = false;
+            expectOperand = false;
+            return parseArg(ic);
+        }
+        if (cmd == QLatin1String("text") || cmd == QLatin1String("textrm") || cmd == QLatin1String("mbox")) {
+            const QString txt = readRawGroup();
+            expectOperand = false;
+            return std::make_unique<GlyphBox>(txt, makeMathFont(ctx.pt, false, ctx.bold, ctx.textFamily));
         }
         if (cmd == QLatin1String("mathbb")) {
-            const QString raw = parseRawGroup();
+            const QString raw = readRawGroup();
             QString res;
             for (const QChar c : raw)
                 res += blackboardChar(c);
-            return res;
+            expectOperand = false;
+            return std::make_unique<GlyphBox>(res, makeMathFont(ctx.pt, false, ctx.bold));
         }
+
         if (cmd == QLatin1String("overline") || cmd == QLatin1String("bar")) {
-            return QStringLiteral("<span style=\"text-decoration:overline;\">") + parseArg(upright) +
-                   QStringLiteral("</span>");
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Overline, ctx.pt);
         }
         if (cmd == QLatin1String("underline")) {
-            return QStringLiteral("<u>") + parseArg(upright) + QStringLiteral("</u>");
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Underline, ctx.pt);
         }
         if (cmd == QLatin1String("hat")) {
-            return parseArg(upright) + QStringLiteral("\u0302");
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Hat, ctx.pt);
         }
         if (cmd == QLatin1String("vec")) {
-            return parseArg(upright) + QStringLiteral("\u20D7");
-        }
-        if (cmd == QLatin1String("dot")) {
-            return parseArg(upright) + QStringLiteral("\u0307");
-        }
-        if (cmd == QLatin1String("ddot")) {
-            return parseArg(upright) + QStringLiteral("\u0308");
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Vec, ctx.pt);
         }
         if (cmd == QLatin1String("tilde")) {
-            return parseArg(upright) + QStringLiteral("\u0303");
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Tilde, ctx.pt);
+        }
+        if (cmd == QLatin1String("dot")) {
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Dot, ctx.pt);
+        }
+        if (cmd == QLatin1String("ddot")) {
+            expectOperand = false;
+            return std::make_unique<AccentBox>(parseArg(ctx), AccentBox::Ddot, ctx.pt);
         }
 
-        if (isBigOp(cmd)) {
-            const QString sym = symbolMap().value(cmd, cmd);
-            const double scale = display ? 1.55 : 1.2;
-            return QStringLiteral("<span style=\"font-style:normal; font-size:%1pt;\">%2</span>")
-                .arg(opt.basePt * scale, 0, 'f', 1)
-                .arg(sym);
+        // Big integral operators
+        if (cmd == QLatin1String("int") || cmd == QLatin1String("iint") ||
+            cmd == QLatin1String("iiint") || cmd == QLatin1String("oint")) {
+            const QString sym = symbolMap().value(cmd);
+            const double scale = ctx.display ? 1.85 : 1.45;
+            const QFont f = makeMathFont(ctx.pt * scale, false, false, bigOpMathFamily());
+            // Center the tall integral vertically on the math axis
+            const QFontMetricsF fm(f);
+            const QRectF tight = fm.tightBoundingRect(sym);
+            const qreal glyphMid = (tight.top() + tight.bottom()) * 0.5;
+            const qreal mathAxis = -ctx.pt * 0.34;
+            expectOperand = true;
+            return std::make_unique<GlyphBox>(sym, f, OpKind::BigIntegral, mathAxis - glyphMid);
         }
 
-        if (const auto it = uprightFunctions().constFind(cmd); it != uprightFunctions().constEnd()) {
-            return QStringLiteral("<span style=\"font-style:normal;\">") + *it + QStringLiteral("</span>&thinsp;");
+        // Big stacked operators (sum, prod, bigcup, bigcap)
+        if (cmd == QLatin1String("sum") || cmd == QLatin1String("prod") ||
+            cmd == QLatin1String("coprod") || cmd == QLatin1String("bigcup") || cmd == QLatin1String("bigcap")) {
+            const QString sym = symbolMap().value(cmd);
+            const double scale = ctx.display ? 1.65 : 1.35;
+            const QFont f = makeMathFont(ctx.pt * scale, false, false, bigOpMathFamily());
+            const QFontMetricsF fm(f);
+            const QRectF tight = fm.tightBoundingRect(sym);
+            const qreal glyphMid = (tight.top() + tight.bottom()) * 0.5;
+            const qreal mathAxis = -ctx.pt * 0.34;
+            expectOperand = true;
+            return std::make_unique<GlyphBox>(sym, f, OpKind::BigStacked, mathAxis - glyphMid);
         }
 
+        // lim with stacked subscript below
+        if (cmd == QLatin1String("lim")) {
+            expectOperand = true;
+            return std::make_unique<GlyphBox>(QStringLiteral("lim"), makeMathFont(ctx.pt, false, ctx.bold),
+                                              OpKind::BigStacked);
+        }
+
+        // Upright named functions (sin, cos, det, log, ...)
+        if (isUprightFunction(cmd)) {
+            auto row = std::make_unique<RowBox>();
+            row->add(std::make_unique<GlyphBox>(cmd, makeMathFont(ctx.pt, false, ctx.bold)));
+            row->add(std::make_unique<SpaceBox>(ctx.pt * 0.18));
+            expectOperand = true;
+            return row;
+        }
+
+        // Known math symbols
         if (const auto it = symbolMap().constFind(cmd); it != symbolMap().constEnd()) {
-            return *it;
+            const bool isBin = isBinaryOrRelCmd(cmd);
+            if (isBin) {
+                const qreal pad = expectOperand ? 0.0 : ctx.pt * 0.26;
+                expectOperand = true;
+                return makePaddedOperator(*it, ctx, pad);
+            }
+            expectOperand = false;
+            return std::make_unique<GlyphBox>(*it, makeMathFont(ctx.pt, false, ctx.bold));
         }
 
-        // Unknown command: render cleanly without raw backslash clutter if simple
-        return QStringLiteral("\\") + cmd.toHtmlEscaped();
+        // Unknown command: show upright without crashing
+        expectOperand = false;
+        return std::make_unique<GlyphBox>(QStringLiteral("\\") + cmd, makeMathFont(ctx.pt, false, ctx.bold));
     }
 };
 
 } // namespace
 
-QString MathRenderer::toHtml(const QString &latex, bool display, const RenderOptions &opt)
+MathRenderer::MathRenderOutput MathRenderer::renderImage(const QString &latex, bool display, const RenderOptions &opt)
 {
-    Parser p(latex.trimmed(), display, opt);
-    const QString body = p.parseAll();
+    const QString trimmed = latex.trimmed();
+    if (trimmed.isEmpty())
+        return {};
 
-    if (display) {
-        return QStringLiteral(
-                   "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" bgcolor=\"%1\" "
-                   "style=\"margin-top:6px; margin-bottom:14px; border-style:none;\">"
-                   "<tr><td align=\"center\" style=\"padding:10px 14px; color:%2; %3\">%4</td></tr></table>")
-            .arg(opt.pal.codeBg, opt.pal.fg, mathFontCss(opt, 1.15), body);
+    StyleCtx root;
+    root.pt = opt.basePt * (display ? 1.28 : 1.12);
+    root.display = display;
+    root.textFamily = opt.bodyFamily;
+
+    MathParser parser(trimmed, root);
+    BoxPtr box = parser.parse();
+    if (!box || box->width <= 0.1)
+        return {};
+
+    // Match the exact screen DPR so Qt's QTextDocumentLayout draws the image 1:1
+    // without nearest-neighbor downscaling (which causes jagged edges on 1x displays).
+    const qreal dpr = qMax<qreal>(1.0, opt.dpr);
+    const qreal padX = display ? 6.0 : 2.0;
+    const qreal padY = display ? 4.0 : 1.5;
+
+    qreal topExtent = box->ascent + padY;
+    qreal botExtent = box->descent + padY;
+
+    // For inline math, align the math axis (0.34 * pt above baseline) to the
+    // exact vertical midpoint of the image so `<img style="vertical-align:middle">`
+    // lines up dead-level with the surrounding paragraph text.
+    if (!display) {
+        const qreal mathAxis = root.pt * 0.34;
+        const qreal aboveAxis = qMax(0.0, topExtent - mathAxis);
+        const qreal belowAxis = botExtent + mathAxis;
+        const qreal half = qMax(aboveAxis, belowAxis);
+        topExtent = half + mathAxis;
+        botExtent = qMax(0.0, half - mathAxis);
     }
 
-    return QStringLiteral("<span style=\"color:%1; %2\">%3</span>")
-        .arg(opt.pal.fg, mathFontCss(opt, 1.04), body);
+    const int logicalW = qMax(4, int(std::ceil(box->width + padX * 2.0)));
+    const int logicalH = qMax(4, int(std::ceil(topExtent + botExtent)));
+
+    QImage img(qRound(logicalW * dpr), qRound(logicalH * dpr), QImage::Format_ARGB32_Premultiplied);
+    img.setDevicePixelRatio(dpr);
+    img.fill(Qt::transparent);
+
+    QPainter painter(&img);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    painter.setPen(QColor(opt.pal.fg));
+    box->draw(painter, padX, topExtent);
+    painter.end();
+
+    return {img, true};
 }

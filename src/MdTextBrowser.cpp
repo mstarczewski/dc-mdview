@@ -210,7 +210,8 @@ void MdTextBrowser::updateColumnMargins()
     repositionLinkPreview();
 }
 
-void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &opt)
+void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &opt,
+                                    const QHash<QString, QImage> &mathImages)
 {
     m_hasActiveImages = html.contains(QLatin1String("<img"), Qt::CaseInsensitive);
     for (auto &anim : m_movies) {
@@ -224,8 +225,20 @@ void MdTextBrowser::setMarkdownHtml(const QString &html, const RenderOptions &op
         }
     }
 
+    // Evict stale rendered math formulas from previous zoom/theme before adding new ones.
+    for (auto it = m_rawImages.begin(); it != m_rawImages.end();) {
+        if (it.key().startsWith(QLatin1String("math://")))
+            it = m_rawImages.erase(it);
+        else
+            ++it;
+    }
+
     m_lastImageMaxW = maxImageWidth();
     document()->clear();
+    for (auto it = mathImages.constBegin(); it != mathImages.constEnd(); ++it) {
+        m_rawImages.insert(it.key(), it.value());
+        document()->addResource(QTextDocument::ImageResource, QUrl(it.key()), scaleToFit(it.value()));
+    }
     document()->setDocumentMargin(0);
     document()->setDefaultStyleSheet(MarkdownRenderer::styleSheet(opt));
     document()->setHtml(html);
